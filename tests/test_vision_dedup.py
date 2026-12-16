@@ -1,0 +1,155 @@
+import os
+import random
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "benchmarks"))
+
+from synth import TRANSFORMS, make_image, write_pgm          # noqa: E402
+from vision_dedup.index import BKTree, MultiIndex, UnionFind            # noqa: E402
+from vision_dedup.cli import main as cli_main                # noqa: E402
+from vision_dedup.hashes import HASHERS, hamming, hash_image  # noqa: E402
+from vision_dedup.scan import scan                           # noqa: E402
+
+
+class TestHashes(unittest.TestCase):
+    def test_identical_image_distance_zero(self):
+        img = make_image(7)
+        for hasher in HASHERS.values():
+            self.assertEqual(hamming(hasher(img), hasher(img)), 0)
+
+    def test_transforms_stay_close(self):
+        # Photometric transforms (brightness/contrast/noise/blur) must
+        # stay very close. Reframing (crop/shift) is the known hard case
+        # for all three global hashes — the benchmark quantifies it —
+        # so it only gets a loose sanity bound here.
+        img = make_image(11)
+        for name, hasher in HASHERS.items():
+            base = hasher(img)
+            for tname, fn in TRANSFORMS.items():
+                d = hamming(base, hasher(fn(img, 99)))
+                bound = 22 if tname == "crop_shift" else 8
+                self.assertLessEqual(d, bound, f"{name}/{tname}: {d}")
+
+    def test_different_images_far_apart(self):
+        a, b = make_image(1), make_image(2)
+        for name, hasher in HASHERS.items():
+            self.assertGreater(hamming(hasher(a), hasher(b)), 12, name)
+
+    def test_hash_is_64_bit(self):
+        img = make_image(3)
+        for hasher in HASHERS.values():
+            self.assertTrue(0 <= hasher(img) < 2 ** 64)
+
+
+class TestBKTree(unittest.TestCase):
+    def test_matches_brute_force(self):
+        rng = random.Random(123)
+        hashes = [rng.getrandbits(64) for _ in range(800)]
+        for i in range(0, 800, 25):  # plant near-duplicates
+            h = hashes[i]
+            for bit in rng.sample(range(64), 5):
+                h ^= 1 << bit
+            hashes.append(h)
+        tree = BKTree()
+        for i, h in enumerate(hashes):
+            tree.add(h, str(i))
+        for radius in (0, 4, 8, 12):
+            for q in hashes[::37]:
+                got = sorted(tree.search(q, radius))
+                want = sorted((str(i), hamming(q, h))
+                              for i, h in enumerate(hashes)
+                              if hamming(q, h) <= radius)
+                self.assertEqual(got, want)
+
+    def test_multi_index_matches_brute_force(self):
+        rng = random.Random(321)
+        hashes = [rng.getrandbits(64) for _ in range(3000)]
+        for i in range(0, 3000, 17):  # plant near-duplicates
+            h = hashes[i]
+            for bit in rng.sample(range(64), rng.randint(0, 12)):
+                h ^= 1 << bit
+            hashes.append(h)
+        index = MultiIndex()
+        for i, h in enumerate(hashes):
+            index.add(h, str(i))
+        for radius in (0, 4, 6, 8, 10, 12, 20):
+            for q in hashes[::101]:
+                got = sorted(index.search(q, radius))
+                want = sorted((str(i), hamming(q, h))
+                              for i, h in enumerate(hashes)
+                              if hamming(q, h) <= radius)
+                self.assertEqual(got, want, f"radius={radius}")
+
+    def test_multi_index_verifies_few_candidates(self):
+        rng = random.Random(9)
+        index = MultiIndex()
+        for i in range(20000):
+            index.add(rng.getrandbits(64), str(i))
+        list(index.search(rng.getrandbits(64), 10))
+        # Exact verification must touch only a small candidate set.
+        self.assertLess(index.distance_evals, 20000 // 20)
+
+    def test_duplicate_hash_keeps_all_ids(self):
+        tree = BKTree()
+        tree.add(42, "a")
+        tree.add(42, "b")
+        self.assertEqual(sorted(tree.search(42, 0)), [("a", 0), ("b", 0)])
+
+    def test_union_find_clusters(self):
+        uf = UnionFind()
+        uf.union("a", "b")
+        uf.union("b", "c")
+        uf.union("x", "y")
+        self.assertEqual(sorted(uf.groups()), [["a", "b", "c"], ["x", "y"]])
+
+
+class TestScan(unittest.TestCase):
+    def _dataset(self, root):
+        for split in ("train", "val", "test"):
+            os.makedirs(os.path.join(root, split))
+        base = make_image(21)
+        write_pgm(base, os.path.join(root, "train", "a.pgm"))
+        # near-duplicate of train/a leaked into test
+        write_pgm(TRANSFORMS["brightness+25"](base, 1),
+                  os.path.join(root, "test", "a_copy.pgm"))
+        write_pgm(make_image(22), os.path.join(root, "train", "b.pgm"))
+        write_pgm(make_image(23), os.path.join(root, "val", "c.pgm"))
+        with open(os.path.join(root, "train", "broken.pgm"), "wb") as fh:
+            fh.write(b"not an image")
+
+    def test_scan_finds_leakage_and_errors(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            report = scan(root, method="phash", threshold=10)
+            self.assertEqual(len(report.records), 4)
+            self.assertEqual(len(report.leakage), 1)
+            a, b, d = report.leakage[0]
+            self.assertEqual({a, b},
+                             {"train/a.pgm", "test/a_copy.pgm"})
+            self.assertLessEqual(d, 10)
+            self.assertEqual(len(report.errors), 1)
+            self.assertEqual(report.clusters,
+                             [["test/a_copy.pgm", "train/a.pgm"]])
+
+    def test_cli_fail_on_leakage_exit_code(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            out = os.path.join(root, "report.json")
+            code = cli_main(["scan", root, "--format", "json",
+                             "--output", out, "--fail-on-leakage"])
+            self.assertEqual(code, 2)
+            self.assertTrue(os.path.exists(out))
+
+    def test_hash_image_roundtrip_pgm(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "x.pgm")
+            write_pgm(make_image(5), path)
+            self.assertEqual(hash_image(path, "phash"),
+                             hash_image(path, "phash"))
+
+
+if __name__ == "__main__":
+    unittest.main()
