@@ -1,8 +1,8 @@
 # vision-dedup-lab 🪷
 
-**Tìm ảnh trùng / gần trùng và rò rỉ train–val–test trong dataset thị giác máy tính** bằng perceptual hash (aHash / dHash / pHash) kết hợp **multi-index hashing** — tìm kiếm chính xác trong không gian Hamming mà không cần so sánh mọi cặp ảnh.
+**Tìm ảnh trùng / gần trùng và rò rỉ train–val–test trong dataset thị giác máy tính** bằng perceptual hash (aHash / dHash / pHash / **segment hash chống crop**) kết hợp **multi-index hashing** — tìm kiếm chính xác trong không gian Hamming mà không cần so sánh mọi cặp ảnh.
 
-> **English summary:** A zero-dependency Python tool that finds exact/near-duplicate images and train/val/test leakage in image datasets. It implements aHash, dHash and pHash from scratch, and searches 64-bit hashes with multi-index hashing (Norouzi et al., TPAMI 2014) instead of O(n²) pairwise comparison — measured ~119× fewer Hamming-distance evaluations than brute force at n=22,000, with results verified identical to brute force. Ships with a CLI (Markdown/JSON reports, CI-friendly exit code), unit tests, a reproducible synthetic benchmark, and a demo.
+> **English summary:** A zero-dependency Python tool that finds exact/near-duplicate images and train/val/test leakage in image datasets. It implements aHash, dHash and pHash from scratch, and searches 64-bit hashes with multi-index hashing (Norouzi et al., TPAMI 2014) instead of O(n²) pairwise comparison — measured ~119× fewer Hamming-distance evaluations than brute force at n=22,000, with results verified identical to brute force. v0.2 adds crop-resistant segment hashing (17-window pHash ladder, min-over-window-pairs distance): centre/corner crops that move the global pHash 23–34 bits (recall 0) are caught with recall 0.92–1.00 at threshold 8, at a measured false-positive cost of ~0.001. Ships with a CLI (Markdown/JSON reports, CI-friendly exit code), unit tests, a reproducible synthetic benchmark, and a demo.
 
 ## Vì sao cần?
 
@@ -27,7 +27,27 @@ Multi-index hashing hợp với chế độ này hơn: chia hash thành 4 khối
 60 ảnh gốc, mỗi ảnh 6 biến đổi mô phỏng trùng lặp thực tế (sáng hơn, tương phản, nhiễu, mờ, crop/shift, sáng+nhiễu) — 360 cặp trùng thật:
 
 - Với biến đổi **quang học** (sáng/tương phản/nhiễu/mờ): cả ba hash đạt **recall 1.000** ở ngưỡng Hamming ≤ 8–10, **false positive rate 0** trên 1.770 cặp ảnh khác nhau.
-- **Crop/shift là điểm yếu thật** của mọi hash toàn cục: khoảng cách trung bình 11–14, recall toàn cục ở ngưỡng ≤10 chỉ còn 0,86–0,89. Đây là giới hạn đã đo được, không giấu: nếu dataset của bạn hay bị cắt khung lại, cần hash theo vùng (segment hash) — nằm trong hướng phát triển bên dưới.
+- **Crop/shift là điểm yếu thật** của mọi hash toàn cục: khoảng cách trung bình 11–14, recall toàn cục ở ngưỡng ≤10 chỉ còn 0,86–0,89; crop thật (cắt còn 59–78% khung) đẩy pHash đi 23–34 bit, recall **0**. v0.2 xử lý việc này bằng segment hash, xem mục dưới.
+
+## v0.2 — Segment hash chống crop/reframe
+
+Ý tưởng: thay vì một hash cho cả khung, hash **17 cửa sổ** theo thang cố định (toàn ảnh + crop tâm ở 4 thang 0,88/0,76/0,64/0,52 + 4 góc ở 3 thang 0,88/0,76/0,64); khoảng cách giữa hai ảnh = **min trên mọi cặp cửa sổ**. Nếu ảnh B là bản crop của A, sẽ có một cửa sổ của A đóng khung gần đúng nội dung của B, nên cặp đó vẫn gần nhau dù hai hash toàn cục đã xa nhau. Thang cửa sổ được chọn bằng cách quét nhiều bố cục trên crop tổng hợp có tỉ lệ cố ý nằm *giữa* các thang, để benchmark không bị "ăn gian" bởi khớp cửa sổ chính xác. Tìm kiếm vẫn chính xác: mỗi hash cửa sổ được đưa vào cùng multi-index, cặp ảnh báo một lần với khoảng cách min.
+
+Đo trên 60 ảnh gốc, crop giữa-thang (chi tiết ở [`docs/benchmark-results.md`](docs/benchmark-results.md)):
+
+| Biến đổi | pHash toàn cục TB / recall@10 | Segment TB / recall@8 |
+|---|---|---|
+| Crop tâm còn 78% / 66% / 59% | 22,8–31,2 / 0,000 | 2,0–3,2 / **1,000** |
+| Crop góc còn 78% / 74% | 33,4–33,8 / 0,000 | 3,2–5,8 / **0,917–1,000** |
+| Crop lệch tâm / đổi tỉ lệ khung | 18,1–26,2 / 0,000–0,067 | 7,0–8,1 / 0,667–0,767 |
+| Crop/shift nhẹ | 12,3 / 0,333 | 7,1 / 0,817 |
+
+Cái giá, cũng đo thật: 289 cặp cửa sổ khiến khoảng cách min giữa ảnh *khác nhau* co lại (TB 17,4 thay vì 31,6), FPR@8 tăng từ 0 lên **0,0011** (1.770 cặp âm tính) và chi phí hash ~17× (121 ms vs 7 ms mỗi ảnh 96×96, Python thuần). Vì vậy segment dùng ngưỡng mặc định **8** (đừng dùng 10: FPR@10 = 0,0102). Crop lệch tâm mạnh và crop đổi tỉ lệ khung vẫn là giới hạn thật.
+
+```bash
+vision-dedup scan ./dataset --method segment            # ngưỡng mặc định 8
+vision-dedup hash anh_goc.jpg anh_bi_crop.jpg --method segment
+```
 
 ## Cài đặt & dùng
 
@@ -58,9 +78,9 @@ vision-dedup hash anh1.jpg anh2.jpg
 Dùng như thư viện:
 
 ```python
-from vision_dedup import scan, hash_image, hamming
+from vision_dedup import scan, hash_image, hamming, segment_hashes, segment_distance
 
-report = scan("./dataset", method="phash", threshold=10)
+report = scan("./dataset", method="segment", threshold=8)  # chống crop
 print(len(report.leakage), "cặp rò rỉ giữa các split")
 for cluster in report.clusters:
     print(cluster)
@@ -75,17 +95,17 @@ PYTHONPATH=src python3 examples_demo.py
 ## Kiểm chứng
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests   # 12 test
+PYTHONPATH=src python3 -m unittest discover -s tests   # 16 test
 PYTHONPATH=src python3 benchmarks/bench.py             # sinh lại docs/benchmark-results.md
 ```
 
-Test bao gồm: tính đúng của cả ba hash, multi-index và BK-tree khớp brute force ở nhiều bán kính (kể cả bán kính lớn rơi về quét tuyến tính), phát hiện rò rỉ + file hỏng khi quét, và mã thoát CI.
+Test bao gồm: tính đúng của cả ba hash, segment hash bắt được crop tâm/góc mà pHash toàn cục bỏ sót (kể cả quét rò rỉ ảnh bị crop lọt split), multi-index và BK-tree khớp brute force ở nhiều bán kính (kể cả bán kính lớn rơi về quét tuyến tính), phát hiện rò rỉ + file hỏng khi quét, và mã thoát CI.
 
 ## Cấu trúc
 
 ```
 src/vision_dedup/
-  hashes.py   aHash/dHash/pHash từ đầu (DCT tự cài), đọc PGM/PPM không cần thư viện
+  hashes.py   aHash/dHash/pHash + segment hash 17 cửa sổ (DCT tự cài), đọc PGM/PPM không cần thư viện
   index.py    MultiIndex (multi-index hashing), BKTree (baseline so sánh), UnionFind
   scan.py     quét dataset, gom cụm trùng, phát hiện rò rỉ split, báo cáo MD/JSON
   cli.py      giao diện dòng lệnh
@@ -96,7 +116,8 @@ docs/         kết quả benchmark sinh tự động
 
 ## Hướng phát triển
 
-- [ ] Hash theo vùng (segment/crop-resistant hashing) để xử lý crop/shift — điểm yếu đã đo ở trên
+- [x] Hash theo vùng (segment/crop-resistant hashing) để xử lý crop/shift — xong ở v0.2, xem mục trên
+- [ ] Cửa sổ cạnh (edge strips) cho crop đổi tỉ lệ khung — recall hiện 0,667
 - [ ] Quét tăng dần (lưu hash, chỉ xử lý file mới/đổi) cho dataset lớn chạy lại nhiều lần
 - [ ] Tùy chọn embedding (CLIP/DINO) cho trùng lặp ngữ nghĩa, đối chiếu với hash cổ điển
 - [ ] Benchmark trên dataset thật công khai
