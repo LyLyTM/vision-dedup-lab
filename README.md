@@ -2,7 +2,7 @@
 
 **Tìm ảnh trùng / gần trùng và rò rỉ train–val–test trong dataset thị giác máy tính** bằng perceptual hash (aHash / dHash / pHash / **segment hash chống crop**) kết hợp **multi-index hashing** — tìm kiếm chính xác trong không gian Hamming mà không cần so sánh mọi cặp ảnh.
 
-> **English summary:** A zero-dependency Python tool that finds exact/near-duplicate images and train/val/test leakage in image datasets. It implements aHash, dHash and pHash from scratch, and searches 64-bit hashes with multi-index hashing (Norouzi et al., TPAMI 2014) instead of O(n²) pairwise comparison — measured ~119× fewer Hamming-distance evaluations than brute force at n=22,000, with results verified identical to brute force. v0.2 adds crop-resistant segment hashing (window pHash ladder, min-over-window-pairs distance): centre/corner crops that move the global pHash 23–34 bits (recall 0) are caught at threshold 8. v0.3 adds an incremental hash cache (JSON, keyed by path+size+mtime). v0.4 adds edge strips (full-width/full-height bands, 35 windows total): wide/tall aspect-ratio crops and edge-flush crops, previously recall 0.05–0.65, now reach recall 1.000 at threshold 8 on the synthetic benchmark, at a measured false-positive cost of 0.0034; the cache amortises the hashing cost (60-image re-scan 19.8 s cold → 0.58 s warm). Ships with a CLI (Markdown/JSON reports, CI-friendly exit code), unit tests, a reproducible synthetic benchmark, and a demo.
+> **English summary:** A zero-dependency Python tool that finds exact/near-duplicate images and train/val/test leakage in image datasets. It implements aHash, dHash and pHash from scratch, and searches 64-bit hashes with multi-index hashing (Norouzi et al., TPAMI 2014) instead of O(n²) pairwise comparison — measured ~119× fewer Hamming-distance evaluations than brute force at n=22,000, with results verified identical to brute force. v0.2 adds crop-resistant segment hashing (window pHash ladder, min-over-window-pairs distance): centre/corner crops that move the global pHash 23–34 bits (recall 0) are caught at threshold 8. v0.3 adds an incremental hash cache (JSON, keyed by path+size+mtime). v0.4 adds edge strips (full-width/full-height bands, 35 windows total): wide/tall aspect-ratio crops and edge-flush crops, previously recall 0.05–0.65, now reach recall 1.000 at threshold 8 on the synthetic benchmark, at a measured false-positive cost of 0.0034; the cache amortises the hashing cost (60-image re-scan 19.8 s cold → 0.58 s warm). v0.5 adds an evidence trail: instead of a bare similarity score, each segment-mode pair explains *how* it matches — same frame, crop of the other (with the crop rectangle recovered by window composition), or shared sub-region — measured at 0.90–1.00 relation accuracy and 0.85–0.95 crop-rectangle IoU on transformation chains, with no relation claimed for unrelated pairs. Ships with a CLI (Markdown/JSON reports, CI-friendly exit code), unit tests, a reproducible synthetic benchmark, and a demo.
 
 ## Vì sao cần?
 
@@ -64,6 +64,33 @@ vision-dedup scan ./dataset --method segment --cache .dedup-cache.json
 
 Đo thật (`benchmarks/bench_incremental.py`, 60 ảnh tổng hợp, segment hash 35 cửa sổ/ảnh): quét nguội **19.765 ms** → quét lại cache ấm **580 ms (~34×)**, đổi 5 file rồi quét lại **2.304 ms (~9×)**; kết quả cặp trùng/rò rỉ giống hệt quét nguội (có test đối chiếu). Cache của thang cửa sổ cũ (17 hash/ảnh, trước v0.4) tự bị nhận diện và tính lại, không bao giờ dùng lẫn.
 
+## v0.5 — Evidence trail: từ điểm tương đồng sang bằng chứng biến đổi
+
+Một con số khoảng cách chỉ nói *rằng* hai ảnh khớp, không nói *vì sao* — và một điểm số trần rất khó kiểm toán: cặp này là crop tâm, reframe đổi tỉ lệ, nén lại, hay dương tính giả tình cờ chung một cửa sổ nhỏ? v0.5 biến cặp cửa sổ thắng thành một lời giải thích kiểm chứng được, theo tinh thần "from similarity to evidence" (dự đoán biến đổi, không chỉ chấm điểm):
+
+- **Quan hệ suy luận**: `same_frame` (đổi sáng/màu, resize, nén lại), `b_is_crop_of_a` / `a_is_crop_of_b` (kèm khung crop ước lượng + tỉ lệ diện tích giữ lại), `shared_subregion` (cả hai cùng reframe, chỉ còn vùng chung), hoặc `no_match` (vượt ngưỡng — vẫn trả trail để xem, nhưng không khẳng định quan hệ).
+- **Khung crop bằng phép hợp cửa sổ (window composition)**: nếu cửa sổ `w_b` của B khớp cửa sổ `w_a` của A và B là khung con R của A thì `w_a = R ∘ w_b`, giải ngược được R liên tục — ví dụ `band-top64` của A khớp `band-top88` của B nghĩa là B ≈ 0,64/0,88 = 73% phía trên của A, dù không cửa sổ nào là toàn khung. Nếu R giải ra tràn khỏi khung đơn vị thì hai ảnh chỉ giao nhau một vùng, không ảnh nào chứa ảnh nào.
+- **Phạt Occam khi chọn lời giải thích**: với 1.225 cặp cửa sổ, một cặp cửa sổ con thắng cặp toàn khung 1–2 bit do tình cờ là chuyện thường (đo thật: sáng+nhiễu, khoảng cách toàn cục 2 nhưng cửa sổ con tốt nhất 0). Giải thích "crop" bị phạt +2 bit, "vùng chung" +4 bit so với "cùng khung" — câu chuyện phức tạp hơn phải thắng hơn mức phạt của nó. Khoảng cách min thô và top-3 trail vẫn được báo nguyên vẹn.
+
+Đo trên 30 ảnh gốc, chuỗi biến đổi có ground truth (`benchmarks/bench_evidence.py`, tỉ lệ crop cố ý nằm giữa thang cửa sổ):
+
+| Chuỗi biến đổi | recall@8 | Quan hệ đúng | IoU khung crop TB |
+|---|---|---|---|
+| sáng + nhiễu / resize + lượng tử hóa | 1,000 | 1,000 (`same_frame`) | — |
+| crop tâm 78% / crop + sáng + nhiễu | 1,000 | 1,000 | 0,93–0,95 |
+| crop góc 78% / wide trên 70% / tall trái 70% | 1,000 | 0,900 (còn lại `shared_subregion`) | 0,94–0,95 |
+| crop rồi crop tiếp (còn ~61% khung) | 1,000 | 1,000 | 0,851 |
+| cả hai reframe ngược góc (TL 80% vs BR 80%) | 0,733 | 22 `shared_subregion`, 8 `no_match`, **0 khẳng định crop sai** | — |
+| ảnh không liên quan (30 cặp) | — | 30/30 `no_match` | — |
+
+Chuỗi tích lũy crop → sáng → nhiễu → lượng tử hóa 16 mức → resize 0,5: khoảng cách TB đi 2,4 → 3,8, recall@8 giữ 1,000 và quan hệ vẫn đúng `b_is_crop_of_a` ở mọi bước — từng bước nhẹ, cả chuỗi thì không, nhưng bằng chứng vẫn lần được. Giới hạn thật: khung crop ước lượng từ một cặp cửa sổ trên thang cố định nên sai số cỡ một thang (IoU 0,85–0,95, không phải biên chính xác); biến đổi quang học không để lại dấu vết cửa sổ nên chỉ báo `same_frame`; crop lệch tâm mạnh vẫn là giới hạn của chính segment hash.
+
+```bash
+vision-dedup explain anh_goc.jpg anh_bi_crop.jpg          # exit 0 nếu khớp, 1 nếu không
+vision-dedup explain anh_goc.jpg anh_bi_crop.jpg --format json
+# báo cáo scan --method segment (MD + JSON) tự kèm evidence cho mỗi cặp
+```
+
 ## Cài đặt & dùng
 
 Không phụ thuộc thư viện ngoài cho PGM/PPM; cài thêm Pillow để đọc JPEG/PNG/…:
@@ -94,7 +121,7 @@ vision-dedup hash anh1.jpg anh2.jpg
 Dùng như thư viện:
 
 ```python
-from vision_dedup import scan, hash_image, hamming, segment_hashes, segment_distance
+from vision_dedup import scan, hash_image, hamming, segment_hashes, segment_distance, explain_pair
 
 report = scan("./dataset", method="segment", threshold=8)  # chống crop
 print(len(report.leakage), "cặp rò rỉ giữa các split")
@@ -111,11 +138,11 @@ PYTHONPATH=src python3 examples_demo.py
 ## Kiểm chứng
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests   # 21 test
+PYTHONPATH=src python3 -m unittest discover -s tests   # 31 test
 PYTHONPATH=src python3 benchmarks/bench.py             # sinh lại docs/benchmark-results.md
 ```
 
-Test bao gồm: tính đúng của cả ba hash, segment hash bắt được crop tâm/góc/wide/tall/sát cạnh mà pHash toàn cục bỏ sót (kể cả quét rò rỉ ảnh bị crop lọt split), multi-index và BK-tree khớp brute force ở nhiều bán kính (kể cả bán kính lớn rơi về quét tuyến tính), phát hiện rò rỉ + file hỏng khi quét, cache tăng dần (dùng lại toàn bộ, file đổi/xóa, cache hỏng/khác method/thang cửa sổ cũ), và mã thoát CI.
+Test bao gồm: evidence trail khớp biến đổi thật (cùng khung/crop tâm/crop wide/cả hai reframe/không liên quan, khung crop trong một thang, CLI `explain`, evidence trong báo cáo scan), tính đúng của cả ba hash, segment hash bắt được crop tâm/góc/wide/tall/sát cạnh mà pHash toàn cục bỏ sót (kể cả quét rò rỉ ảnh bị crop lọt split), multi-index và BK-tree khớp brute force ở nhiều bán kính (kể cả bán kính lớn rơi về quét tuyến tính), phát hiện rò rỉ + file hỏng khi quét, cache tăng dần (dùng lại toàn bộ, file đổi/xóa, cache hỏng/khác method/thang cửa sổ cũ), và mã thoát CI.
 
 ## Cấu trúc
 
@@ -123,6 +150,7 @@ Test bao gồm: tính đúng của cả ba hash, segment hash bắt được cro
 src/vision_dedup/
   hashes.py   aHash/dHash/pHash + segment hash 35 cửa sổ (DCT tự cài), đọc PGM/PPM không cần thư viện
   index.py    MultiIndex (multi-index hashing), BKTree (baseline so sánh), UnionFind
+  evidence.py evidence trail: suy luận quan hệ + khung crop bằng phép hợp cửa sổ
   scan.py     quét dataset, gom cụm trùng, phát hiện rò rỉ split, báo cáo MD/JSON
   cli.py      giao diện dòng lệnh
 benchmarks/   ảnh tổng hợp xác định theo seed + benchmark độ bền/tốc độ
@@ -135,6 +163,7 @@ docs/         kết quả benchmark sinh tự động
 - [x] Hash theo vùng (segment/crop-resistant hashing) để xử lý crop/shift — xong ở v0.2, xem mục trên
 - [x] Cửa sổ cạnh (edge strips) cho crop đổi tỉ lệ khung — xong ở v0.4, recall wide/tall 0,05–0,65 → 1,000
 - [x] Quét tăng dần (lưu hash, chỉ xử lý file mới/đổi) cho dataset lớn chạy lại nhiều lần — xong ở v0.3, xem mục trên
+- [x] Evidence trail: giải thích quan hệ biến đổi + khung crop thay vì điểm số trần — xong ở v0.5
 - [ ] Tùy chọn embedding (CLIP/DINO) cho trùng lặp ngữ nghĩa, đối chiếu với hash cổ điển
 - [ ] Benchmark trên dataset thật công khai
 

@@ -1,10 +1,11 @@
-"""Command-line interface: `vision-dedup scan|hash`."""
+"""Command-line interface: `vision-dedup scan|hash|explain`."""
 from __future__ import annotations
 
 import argparse
 import json
 import sys
 
+from .evidence import explain_pair
 from .hashes import (format_hash, hamming, hash_image,
                      hash_image_segments, segment_distance)
 from .scan import scan
@@ -41,7 +42,34 @@ def main(argv: list[str] | None = None) -> int:
                         choices=["ahash", "dhash", "phash", "segment"],
                         default="phash")
 
+    p_explain = sub.add_parser(
+        "explain", help="giải thích vì sao hai ảnh khớp (evidence trail)")
+    p_explain.add_argument("image_a")
+    p_explain.add_argument("image_b")
+    p_explain.add_argument("--threshold", type=int, default=8,
+                           help="ngưỡng Hamming cửa sổ (mặc định 8)")
+    p_explain.add_argument("--format", choices=["text", "json"],
+                           default="text")
+
     args = parser.parse_args(argv)
+
+    if args.command == "explain":
+        if not 0 <= args.threshold <= 64:
+            parser.error("--threshold phải nằm trong 0..64")
+        evidence = explain_pair(hash_image_segments(args.image_a),
+                                hash_image_segments(args.image_b),
+                                threshold=args.threshold)
+        if args.format == "json":
+            print(json.dumps(evidence.to_dict(),
+                             ensure_ascii=False, indent=2))
+        else:
+            print(f"{args.image_a} ↔ {args.image_b}")
+            print(evidence.summary())
+            for m in evidence.trail:
+                d = m.to_dict()
+                print(f"  trail: {d['window_a']} ↔ {d['window_b']} "
+                      f"distance={d['distance']}")
+        return 0 if evidence.is_match else 1
 
     if args.command == "hash":
         if args.method == "segment":

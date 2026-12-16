@@ -110,3 +110,20 @@ Hash ngẫu nhiên 64-bit, truy vấn bán kính 10, đếm số lần tính kho
 Cả BK-tree và multi-index đều được đối chiếu khớp 100% với brute force trong chính benchmark này (assert): đây là tìm kiếm chính xác, không xấp xỉ.
 
 Nhận xét: khoảng cách Hamming giữa các hash 64-bit ngẫu nhiên tập trung quanh 32±4, nên cửa sổ cắt tỉa [d−r, d+r] của BK-tree ở r=10 chứa gần như mọi cạnh — BK-tree chỉ giảm ~1,3× số lần tính khoảng cách. Multi-index hashing khai thác nguyên lý ngăn kéo (pigeonhole) trên các khối 16-bit nên giảm hàng chục đến hàng trăm lần.
+
+## 4. Evidence trail: suy luận quan hệ biến đổi (v0.5)
+
+Sinh bởi `benchmarks/bench_evidence.py 30` (30 ảnh gốc 80×80, ngưỡng 8, tỉ lệ crop nằm giữa thang cửa sổ). Quan hệ suy bằng phép hợp cửa sổ + phạt Occam (+2 bit cho giải thích crop, +4 cho vùng chung, so với cùng khung).
+
+| Chuỗi biến đổi | recall@8 | dist TB | Quan hệ đúng (strict) | IoU khung crop TB |
+|---|---|---|---|---|
+| bright+noise | 1.000 | 0.2 | 1.000 | — |
+| resize+quantise | 1.000 | 0.0 | 1.000 | — |
+| center_crop78 | 1.000 | 2.4 | 1.000 | 0.945 |
+| corner_crop78 | 1.000 | 3.5 | 0.900 | 0.949 |
+| wide_top70 | 1.000 | 3.9 | 0.900 | 0.943 |
+| tall_left70 | 1.000 | 3.9 | 0.900 | 0.941 |
+| crop+bright+noise | 1.000 | 3.4 | 1.000 | 0.932 |
+| crop_then_crop | 1.000 | 5.0 | 1.000 | 0.851 |
+
+Cả hai reframe ngược góc (A góc trên-trái 80%, B góc dưới-phải 80%): recall@8 0,733, dist TB 7,5, quan hệ 22 `shared_subregion` + 8 `no_match`, không khẳng định crop sai lần nào. Ảnh không liên quan (30 cặp kề): dist TB 16,2, min 10, 30/30 `no_match`. Chuỗi tích lũy crop78 → +sáng → +nhiễu → +lượng tử hóa 16 mức → +resize 0,5: dist TB 2,4 → 3,1 → 3,7 → 3,5 → 3,8, recall@8 = 1,000 và quan hệ `b_is_crop_of_a` đúng 30/30 ở mọi bước.

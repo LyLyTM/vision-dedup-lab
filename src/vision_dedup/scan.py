@@ -12,6 +12,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+from .evidence import explain_pair
 from .index import MultiIndex, UnionFind
 from .hashes import (SEGMENT_WINDOWS, format_hash, hash_image,
                      hash_image_segments)
@@ -43,6 +44,16 @@ class ScanReport:
     cache_hits: int = 0    # hashes reused from the incremental cache
     cache_misses: int = 0  # hashes actually computed this scan
 
+    def _evidence_of(self, a: str, b: str) -> Optional[dict]:
+        """Evidence trail for a pair (segment mode only, else None)."""
+        rec = {r.path: r for r in self.records}
+        ra, rb = rec.get(a), rec.get(b)
+        if ra is None or rb is None or not ra.segment_hashes \
+                or not rb.segment_hashes:
+            return None
+        return explain_pair(ra.segment_hashes, rb.segment_hashes,
+                            threshold=self.threshold).to_dict()
+
     def to_dict(self) -> dict:
         split_of = {r.path: r.split for r in self.records}
         return {
@@ -60,13 +71,15 @@ class ScanReport:
             },
             "near_duplicate_pairs": [
                 {"a": a, "b": b, "distance": d,
-                 "split_a": split_of.get(a), "split_b": split_of.get(b)}
+                 "split_a": split_of.get(a), "split_b": split_of.get(b),
+                 "evidence": self._evidence_of(a, b)}
                 for a, b, d in self.pairs
             ],
             "clusters": self.clusters,
             "leakage_pairs": [
                 {"a": a, "b": b, "distance": d,
-                 "split_a": split_of.get(a), "split_b": split_of.get(b)}
+                 "split_a": split_of.get(a), "split_b": split_of.get(b),
+                 "evidence": self._evidence_of(a, b)}
                 for a, b, d in self.leakage
             ],
             "errors": [{"path": p, "error": e} for p, e in self.errors],
@@ -107,6 +120,15 @@ class ScanReport:
             lines += ["## Cụm ảnh gần trùng", ""]
             for i, cluster in enumerate(self.clusters, 1):
                 lines.append(f"{i}. " + ", ".join(f"`{p}`" for p in cluster))
+            lines.append("")
+        evidence_lines = []
+        for a, b, _dist in self.pairs:
+            ev = self._evidence_of(a, b)
+            if ev is not None:
+                evidence_lines.append(f"- `{a}` ↔ `{b}`: {ev['summary']}")
+        if evidence_lines:
+            lines += ["## Bằng chứng biến đổi (evidence trail)", ""]
+            lines += evidence_lines
             lines.append("")
         if self.errors:
             lines += ["## File không đọc được", ""]

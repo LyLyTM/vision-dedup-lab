@@ -8,13 +8,15 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "benchmarks"))
 
-from synth import (CROP_TRANSFORMS, TRANSFORMS, crop_frac,  # noqa: E402
-                   make_image, write_pgm)
+from synth import (CROP_TRANSFORMS, TRANSFORMS, brightness,  # noqa: E402
+                   crop_frac, make_image, noise, write_pgm)
 from vision_dedup.index import BKTree, MultiIndex, UnionFind            # noqa: E402
 from vision_dedup.cli import main as cli_main                # noqa: E402
 from vision_dedup.hashes import (HASHERS, SEGMENT_WINDOWS,  # noqa: E402
                                  hamming, hash_image, phash,
                                  segment_distance, segment_hashes)
+from vision_dedup.evidence import (compose_rect, explain_images,  # noqa: E402
+                                   explain_pair, window_name)
 from vision_dedup.scan import scan                           # noqa: E402
 
 
@@ -301,6 +303,106 @@ class TestIncrementalCache(unittest.TestCase):
                              (0, 3))
             self.assertTrue(all(len(r.segment_hashes) == 35
                                 for r in report.records))
+
+
+class TestEvidence(unittest.TestCase):
+    """Evidence trail: the explanation must match the known transform."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.img = make_image(5)
+        cls.base = segment_hashes(cls.img)
+
+    def explain(self, other):
+        return explain_pair(self.base, segment_hashes(other))
+
+    def test_window_names_unique(self):
+        names = [window_name(i) for i in range(len(SEGMENT_WINDOWS))]
+        self.assertEqual(len(set(names)), len(names))
+        self.assertEqual(names[0], "full")
+        self.assertIn("band-top88", names)
+        self.assertIn("center76", names)
+
+    def test_compose_rect_algebra(self):
+        # B = top 70% of A; band-top88 of B covers top 61.6% of A.
+        r = compose_rect((0.0, 0.0, 1.0, 0.616), (0.0, 0.0, 1.0, 0.88))
+        self.assertAlmostEqual(r[3], 0.70, places=9)
+        # Identical windows compose to the full frame.
+        r = compose_rect((0.12, 0.12, 0.88, 0.88),
+                         (0.12, 0.12, 0.88, 0.88))
+        for got, want in zip(r, (0.0, 0.0, 1.0, 1.0)):
+            self.assertAlmostEqual(got, want, places=9)
+
+    def test_identical_and_photometric_are_same_frame(self):
+        self.assertEqual(self.explain(self.img).relation, "same_frame")
+        ev = self.explain(noise(brightness(self.img, 20), 6, 1))
+        self.assertEqual(ev.relation, "same_frame")
+        self.assertIsNone(ev.estimated_crop_rect)
+
+    def test_center_crop_relation_and_rect(self):
+        ev = self.explain(crop_frac(self.img, .11, .11, .89, .89))
+        self.assertEqual(ev.relation, "b_is_crop_of_a")
+        rect = ev.estimated_crop_rect
+        self.assertIsNotNone(rect)
+        # True rect (.11,.11,.89,.89); estimate within one ladder rung.
+        for got, want in zip(rect, (.11, .11, .89, .89)):
+            self.assertAlmostEqual(got, want, delta=0.07)
+        self.assertAlmostEqual(ev.retained_area, 0.78 ** 2, delta=0.12)
+        d = ev.to_dict()
+        self.assertEqual(d["relation"], "b_is_crop_of_a")
+        self.assertTrue(d["is_match"])
+        self.assertEqual(len(d["trail"]), 3)
+        json.dumps(d)  # must be JSON-serialisable
+
+    def test_wide_crop_relation(self):
+        ev = self.explain(crop_frac(self.img, 0, 0, 1, .70))
+        self.assertEqual(ev.relation, "b_is_crop_of_a")
+        self.assertAlmostEqual(ev.estimated_crop_rect[3], 0.70,
+                               delta=0.08)
+
+    def test_both_reframed_is_not_a_crop_claim(self):
+        a = crop_frac(self.img, 0, 0, .80, .80)
+        b = crop_frac(self.img, .20, .20, 1, 1)
+        ev = explain_images(a, b)
+        self.assertIn(ev.relation, ("shared_subregion", "no_match"))
+        self.assertIsNone(ev.estimated_crop_rect)
+
+    def test_unrelated_is_no_match(self):
+        ev = self.explain(make_image(6))
+        self.assertEqual(ev.relation, "no_match")
+        self.assertFalse(ev.is_match)
+        self.assertIsNone(ev.estimated_crop_rect)
+
+    def test_wrong_hash_count_rejected(self):
+        with self.assertRaises(ValueError):
+            explain_pair(self.base[:17], self.base)
+
+    def test_scan_report_carries_evidence(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "train"))
+            os.makedirs(os.path.join(root, "test"))
+            write_pgm(self.img, os.path.join(root, "train", "a.pgm"))
+            write_pgm(crop_frac(self.img, .11, .11, .89, .89),
+                      os.path.join(root, "test", "a_crop.pgm"))
+            report = scan(root, method="segment", threshold=8)
+            self.assertEqual(len(report.leakage), 1)
+            pair = report.to_dict()["leakage_pairs"][0]
+            ev = pair["evidence"]
+            # Pair order follows scan order (test/ before train/), so
+            # the crop is side A here; direction must match the paths.
+            self.assertEqual(pair["a"], "test/a_crop.pgm")
+            self.assertEqual(ev["relation"], "a_is_crop_of_b")
+            self.assertIn("Bằng chứng biến đổi", report.to_markdown())
+
+    def test_cli_explain(self):
+        with tempfile.TemporaryDirectory() as root:
+            a = os.path.join(root, "a.pgm")
+            b = os.path.join(root, "b.pgm")
+            write_pgm(self.img, a)
+            write_pgm(crop_frac(self.img, .11, .11, .89, .89), b)
+            self.assertEqual(cli_main(["explain", a, b]), 0)
+            write_pgm(make_image(6), b)
+            self.assertEqual(cli_main(["explain", a, b]), 1)
 
 
 if __name__ == "__main__":
