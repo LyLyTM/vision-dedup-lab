@@ -1,0 +1,69 @@
+"""Command-line interface: `vision-dedup scan|hash`."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from .hashes import format_hash, hamming, hash_image
+from .scan import scan
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="vision-dedup",
+        description="Tìm ảnh trùng/gần trùng và rò rỉ train/val/test "
+                    "bằng perceptual hash + multi-index hashing.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_scan = sub.add_parser("scan", help="quét một thư mục dataset")
+    p_scan.add_argument("root")
+    p_scan.add_argument("--method", choices=["ahash", "dhash", "phash"],
+                        default="phash")
+    p_scan.add_argument("--threshold", type=int, default=10,
+                        help="ngưỡng Hamming tối đa để coi là gần trùng (0..64)")
+    p_scan.add_argument("--format", choices=["md", "json"], default="md")
+    p_scan.add_argument("--output", help="ghi báo cáo ra file thay vì stdout")
+    p_scan.add_argument("--fail-on-leakage", action="store_true",
+                        help="thoát mã 2 nếu phát hiện rò rỉ (dùng cho CI)")
+
+    p_hash = sub.add_parser("hash", help="tính hash của một hoặc hai ảnh")
+    p_hash.add_argument("images", nargs="+")
+    p_hash.add_argument("--method", choices=["ahash", "dhash", "phash"],
+                        default="phash")
+
+    args = parser.parse_args(argv)
+
+    if args.command == "hash":
+        values = []
+        for path in args.images:
+            value = hash_image(path, args.method)
+            values.append(value)
+            print(f"{format_hash(value)}  {path}")
+        if len(values) == 2:
+            print(f"hamming distance: {hamming(values[0], values[1])}")
+        return 0
+
+    if not 0 <= args.threshold <= 64:
+        parser.error("--threshold phải nằm trong 0..64")
+    report = scan(args.root, method=args.method, threshold=args.threshold)
+    text = (json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
+            if args.format == "json" else report.to_markdown())
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as fh:
+            fh.write(text + ("\n" if not text.endswith("\n") else ""))
+        print(f"Đã ghi báo cáo: {args.output} "
+              f"({len(report.records)} ảnh, {len(report.pairs)} cặp gần trùng, "
+              f"{len(report.leakage)} cặp rò rỉ)")
+    else:
+        print(text)
+    if args.fail_on_leakage and report.leakage:
+        print(f"LEAKAGE: {len(report.leakage)} cặp ảnh gần trùng nằm ở "
+              "hai split khác nhau.", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
