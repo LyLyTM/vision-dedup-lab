@@ -2,7 +2,7 @@
 
 **Tìm ảnh trùng / gần trùng và rò rỉ train–val–test trong dataset thị giác máy tính** bằng perceptual hash (aHash / dHash / pHash / **segment hash chống crop**) kết hợp **multi-index hashing** — tìm kiếm chính xác trong không gian Hamming mà không cần so sánh mọi cặp ảnh.
 
-> **English summary:** A zero-dependency Python tool that finds exact/near-duplicate images and train/val/test leakage in image datasets. It implements aHash, dHash and pHash from scratch, and searches 64-bit hashes with multi-index hashing (Norouzi et al., TPAMI 2014) instead of O(n²) pairwise comparison — measured ~119× fewer Hamming-distance evaluations than brute force at n=22,000, with results verified identical to brute force. v0.2 adds crop-resistant segment hashing (17-window pHash ladder, min-over-window-pairs distance): centre/corner crops that move the global pHash 23–34 bits (recall 0) are caught with recall 0.92–1.00 at threshold 8, at a measured false-positive cost of ~0.001. Ships with a CLI (Markdown/JSON reports, CI-friendly exit code), unit tests, a reproducible synthetic benchmark, and a demo.
+> **English summary:** A zero-dependency Python tool that finds exact/near-duplicate images and train/val/test leakage in image datasets. It implements aHash, dHash and pHash from scratch, and searches 64-bit hashes with multi-index hashing (Norouzi et al., TPAMI 2014) instead of O(n²) pairwise comparison — measured ~119× fewer Hamming-distance evaluations than brute force at n=22,000, with results verified identical to brute force. v0.2 adds crop-resistant segment hashing (17-window pHash ladder, min-over-window-pairs distance): centre/corner crops that move the global pHash 23–34 bits (recall 0) are caught with recall 0.92–1.00 at threshold 8, at a measured false-positive cost of ~0.001. v0.3 adds an incremental hash cache (JSON, keyed by path+size+mtime): re-scanning an unchanged 60-image dataset in segment mode drops from 9.7 s to 0.26 s (~37x), and changing 5 files costs ~1.0 s. Ships with a CLI (Markdown/JSON reports, CI-friendly exit code), unit tests, a reproducible synthetic benchmark, and a demo.
 
 ## Vì sao cần?
 
@@ -49,6 +49,17 @@ vision-dedup scan ./dataset --method segment            # ngưỡng mặc địn
 vision-dedup hash anh_goc.jpg anh_bi_crop.jpg --method segment
 ```
 
+## v0.3 — Quét tăng dần (incremental cache)
+
+Dataset lớn quét lại nhiều lần (CI, kiểm tra mỗi lần thêm dữ liệu) không nên giải mã + hash lại toàn bộ ảnh. `--cache` lưu hash vào một file JSON, khóa theo đường dẫn tương đối + kích thước file + mtime (ns); lần quét sau chỉ `stat` file cũ và chỉ tính lại file mới/đổi. File bị xóa/hỏng tự bị loại khỏi cache, cache hỏng hoặc khác `--method` thì tự tính lại từ đầu (cache là tối ưu, không phải nguồn sự thật), ghi cache theo kiểu nguyên tử (file tạm + rename). Lưu ý kinh điển của mtime: file bị ghi lại với cùng kích thước *và* mtime được khôi phục y hệt sẽ bị coi là không đổi.
+
+```bash
+vision-dedup scan ./dataset --method segment --cache .dedup-cache.json
+# báo cáo ghi rõ: Cache tăng dần: 55 dùng lại, 5 tính mới
+```
+
+Đo thật (`benchmarks/bench_incremental.py`, 60 ảnh tổng hợp, segment hash 17 cửa sổ/ảnh): quét nguội **9.697 ms** → quét lại cache ấm **259 ms (~37×)**, đổi 5 file rồi quét lại **1.041 ms (~9×)**; kết quả cặp trùng/rò rỉ giống hệt quét nguội (có test đối chiếu).
+
 ## Cài đặt & dùng
 
 Không phụ thuộc thư viện ngoài cho PGM/PPM; cài thêm Pillow để đọc JPEG/PNG/…:
@@ -61,6 +72,7 @@ Quét một dataset (thư mục con `train/`, `val/`, `test/` được nhận di
 
 ```bash
 vision-dedup scan ./dataset --method phash --threshold 10
+vision-dedup scan ./dataset --method segment --cache .dedup-cache.json  # quét tăng dần
 vision-dedup scan ./dataset --format json --output report.json --fail-on-leakage
 ```
 
@@ -95,11 +107,11 @@ PYTHONPATH=src python3 examples_demo.py
 ## Kiểm chứng
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests   # 16 test
+PYTHONPATH=src python3 -m unittest discover -s tests   # 19 test
 PYTHONPATH=src python3 benchmarks/bench.py             # sinh lại docs/benchmark-results.md
 ```
 
-Test bao gồm: tính đúng của cả ba hash, segment hash bắt được crop tâm/góc mà pHash toàn cục bỏ sót (kể cả quét rò rỉ ảnh bị crop lọt split), multi-index và BK-tree khớp brute force ở nhiều bán kính (kể cả bán kính lớn rơi về quét tuyến tính), phát hiện rò rỉ + file hỏng khi quét, và mã thoát CI.
+Test bao gồm: tính đúng của cả ba hash, segment hash bắt được crop tâm/góc mà pHash toàn cục bỏ sót (kể cả quét rò rỉ ảnh bị crop lọt split), multi-index và BK-tree khớp brute force ở nhiều bán kính (kể cả bán kính lớn rơi về quét tuyến tính), phát hiện rò rỉ + file hỏng khi quét, cache tăng dần (dùng lại toàn bộ, file đổi/xóa, cache hỏng/khác method), và mã thoát CI.
 
 ## Cấu trúc
 
@@ -118,7 +130,7 @@ docs/         kết quả benchmark sinh tự động
 
 - [x] Hash theo vùng (segment/crop-resistant hashing) để xử lý crop/shift — xong ở v0.2, xem mục trên
 - [ ] Cửa sổ cạnh (edge strips) cho crop đổi tỉ lệ khung — recall hiện 0,667
-- [ ] Quét tăng dần (lưu hash, chỉ xử lý file mới/đổi) cho dataset lớn chạy lại nhiều lần
+- [x] Quét tăng dần (lưu hash, chỉ xử lý file mới/đổi) cho dataset lớn chạy lại nhiều lần — xong ở v0.3, xem mục trên
 - [ ] Tùy chọn embedding (CLIP/DINO) cho trùng lặp ngữ nghĩa, đối chiếu với hash cổ điển
 - [ ] Benchmark trên dataset thật công khai
 
