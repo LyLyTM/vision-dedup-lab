@@ -13,7 +13,8 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 from .index import MultiIndex, UnionFind
-from .hashes import (format_hash, hash_image, hash_image_segments)
+from .hashes import (SEGMENT_WINDOWS, format_hash, hash_image,
+                     hash_image_segments)
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp",
               ".pgm", ".ppm", ".tif", ".tiff"}
@@ -127,7 +128,9 @@ def collect_images(root: str) -> List[str]:
     return sorted(found)
 
 
-CACHE_VERSION = 1
+# v2: segment ladder grew 17 -> 35 windows (edge strips, v0.4);
+# older caches are ignored and recomputed, never silently reused.
+CACHE_VERSION = 2
 
 
 def _load_cache(cache_path: Optional[str], method: str) -> dict:
@@ -168,7 +171,7 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
     """Scan `root` for near-duplicates.
 
     method: "ahash" | "dhash" | "phash" for a single global hash, or
-    "segment" for crop-resistant segment hashing (17 window pHashes per
+    "segment" for crop-resistant segment hashing (35 window pHashes per
     image, distance = minimum over window pairs; threshold <= 8
     recommended — see hashes.SEGMENT_WINDOWS for the measured trade-off).
     Segment mode reuses the same exact multi-index: every window hash is
@@ -208,8 +211,8 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
                     hashes = tuple(int(h, 16) for h in cached["hashes"])
                 except (TypeError, ValueError):
                     hashes = None
-            if hashes is not None and (method != "segment"
-                                       or len(hashes) > 1):
+            expected = len(SEGMENT_WINDOWS) if method == "segment" else 1
+            if hashes is not None and len(hashes) == expected:
                 report.cache_hits += 1
             else:
                 hashes = (hash_image_segments(full) if method == "segment"

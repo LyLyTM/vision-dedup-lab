@@ -196,11 +196,23 @@ def format_hash(value: int) -> str:
 # fall *between* ladder rungs, so the benchmark cannot be gamed by an
 # exact window match.
 #
-# Trade-off, also measured: 17 windows mean 289 window pairs per image
-# pair, so the minimum distance between unrelated images shrinks
-# (mean ~17 instead of ~32) and the false-positive rate at threshold 8
-# rises from 0 to ~0.0017. Use threshold <= 8 for segment mode, and
-# expect ~17x the hashing cost of a single global hash.
+# v0.4 adds edge strips ("bands"): full-width horizontal bands and
+# full-height vertical bands, centred and flush to each edge, at the
+# same 0.88/0.76/0.64 rungs (18 more windows, 35 total). The square
+# ladder alone was blind to aspect-ratio reframing — a wide crop
+# (full width, 75% height) or a tall crop (75% width, full height)
+# keeps no square window aligned with the original, and measured
+# recall@8 was only 0.05-0.65 for wide/tall/edge crops. With bands
+# those crops align with a band window and recall@8 reaches 1.000
+# on the synthetic benchmark (crop fractions deliberately between
+# rungs: 0.75/0.70/0.59), including a 59%-height wide crop.
+#
+# Trade-off, also measured: 35 windows mean 1,225 window pairs per
+# image pair, so the minimum distance between unrelated images
+# shrinks (mean ~16 instead of ~32) and the false-positive rate at
+# threshold 8 rises from 0 to ~0.003. Use threshold <= 8 for segment
+# mode, and expect ~35x the hashing cost of a single global hash
+# (the incremental scan cache amortises this on re-scans).
 def _center(frac: float) -> Tuple[float, float, float, float]:
     m = (1.0 - frac) / 2.0
     return (m, m, 1.0 - m, 1.0 - m)
@@ -212,11 +224,26 @@ def _corners(frac: float) -> List[Tuple[float, float, float, float]]:
             (0.0, 1.0 - f, f, 1.0), (1.0 - f, 1.0 - f, 1.0, 1.0)]
 
 
+def _bands(frac: float) -> List[Tuple[float, float, float, float]]:
+    """Edge strips: full-width / full-height bands at one scale.
+
+    Order: centred horizontal, centred vertical, top, bottom, left,
+    right. These align with aspect-ratio crops (wide/tall) and with
+    crops flush to one edge, which no square window matches.
+    """
+    f = frac
+    m = (1.0 - f) / 2.0
+    return [(0.0, m, 1.0, 1.0 - m), (m, 0.0, 1.0 - m, 1.0),
+            (0.0, 0.0, 1.0, f), (0.0, 1.0 - f, 1.0, 1.0),
+            (0.0, 0.0, f, 1.0), (1.0 - f, 0.0, 1.0, 1.0)]
+
+
 #: Window ladder as (x0, y0, x1, y1) fractions of width/height.
 SEGMENT_WINDOWS: Tuple[Tuple[float, float, float, float], ...] = tuple(
     [(0.0, 0.0, 1.0, 1.0)]
     + [_center(f) for f in (0.88, 0.76, 0.64, 0.52)]
     + _corners(0.88) + _corners(0.76) + _corners(0.64)
+    + _bands(0.88) + _bands(0.76) + _bands(0.64)
 )
 
 

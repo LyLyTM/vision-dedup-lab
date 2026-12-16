@@ -6,7 +6,7 @@ from .hashes import (HASHERS, SEGMENT_WINDOWS, crop_fraction, format_hash,
                      segment_distance, segment_hashes)
 from .scan import ScanReport, scan
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 __all__ = [
     "BKTree", "MultiIndex", "UnionFind", "HASHERS", "SEGMENT_WINDOWS",
     "ScanReport", "crop_fraction", "format_hash", "hamming", "hash_image",

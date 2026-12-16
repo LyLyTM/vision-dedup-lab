@@ -48,7 +48,7 @@ def main() -> None:
         incr = timed(f"quét lại ({CHANGED} file đổi)", root, cache)
         print(f"\nNhanh hơn: ấm {cold / warm:.1f}x, "
               f"tăng dần {cold / incr:.1f}x so với quét nguội "
-              f"({N} ảnh, segment hash 17 cửa sổ/ảnh).")
+              f"({N} ảnh, segment hash 35 cửa sổ/ảnh).")
 
 
 if __name__ == "__main__":

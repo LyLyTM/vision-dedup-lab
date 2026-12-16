@@ -108,5 +108,13 @@ CROP_TRANSFORMS = {
     "cornerBR_crop74": lambda im, s: crop_frac(im, .26, .26, 1, 1),
     "offcenter_crop": lambda im, s: crop_frac(im, .18, .04, .93, .79),
     "wide_crop": lambda im, s: crop_frac(im, 0, .125, 1, .875),
+    # Aspect-ratio / edge-flush crops (v0.4 edge strips). Fractions
+    # 0.75/0.70/0.59 again fall between the 0.88/0.76/0.64 band rungs.
+    "wide_top70": lambda im, s: crop_frac(im, 0, 0, 1, .70),
+    "wide_bottom70": lambda im, s: crop_frac(im, 0, .30, 1, 1),
+    "wide_center59": lambda im, s: crop_frac(im, 0, .205, 1, .795),
+    "tall_center75": lambda im, s: crop_frac(im, .125, 0, .875, 1),
+    "tall_left70": lambda im, s: crop_frac(im, 0, 0, .70, 1),
+    "tall_right70": lambda im, s: crop_frac(im, .30, 0, 1, 1),
     "crop_shift": lambda im, s: crop_shift(im),
 }

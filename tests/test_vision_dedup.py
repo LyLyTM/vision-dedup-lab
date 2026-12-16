@@ -50,9 +50,14 @@ class TestHashes(unittest.TestCase):
 
 class TestSegmentHash(unittest.TestCase):
     def test_window_ladder_shape(self):
-        self.assertEqual(len(SEGMENT_WINDOWS), 17)
+        self.assertEqual(len(SEGMENT_WINDOWS), 35)
         self.assertEqual(SEGMENT_WINDOWS[0], (0.0, 0.0, 1.0, 1.0))
-        self.assertEqual(len(segment_hashes(make_image(3))), 17)
+        # Edge strips: full-width / full-height bands are present.
+        self.assertTrue(any(w[0] == 0.0 and w[2] == 1.0 and w[3] < 1.0
+                            for w in SEGMENT_WINDOWS))
+        self.assertTrue(any(w[1] == 0.0 and w[3] == 1.0 and w[2] < 1.0
+                            for w in SEGMENT_WINDOWS))
+        self.assertEqual(len(segment_hashes(make_image(3))), 35)
 
     def test_crops_stay_close_unlike_global(self):
         # The v0.1 weak spot: a centre/corner crop moves the global
@@ -65,6 +70,21 @@ class TestSegmentHash(unittest.TestCase):
                 cropped = CROP_TRANSFORMS[name](img, 1)
                 self.assertGreater(hamming(phash(img), phash(cropped)), 10,
                                    f"{name} should fool global pHash")
+                self.assertLessEqual(
+                    segment_distance(seg, segment_hashes(cropped)), 8,
+                    f"seed={seed} {name}")
+
+    def test_wide_tall_edge_crops_stay_close(self):
+        # v0.4 edge strips: aspect-ratio crops (wide/tall) and crops
+        # flush to one edge aligned with no square window before;
+        # measured recall@8 was 0.05-0.65 with the 17-window ladder.
+        for seed in (11, 12, 13):
+            img = make_image(seed)
+            seg = segment_hashes(img)
+            for name in ("wide_crop", "wide_top70", "wide_bottom70",
+                         "wide_center59", "tall_center75",
+                         "tall_left70", "tall_right70"):
+                cropped = CROP_TRANSFORMS[name](img, 1)
                 self.assertLessEqual(
                     segment_distance(seg, segment_hashes(cropped)), 8,
                     f"seed={seed} {name}")
@@ -93,9 +113,9 @@ class TestSegmentHash(unittest.TestCase):
             a, b, d = seg.leakage[0]
             self.assertEqual({a, b}, {"train/a.pgm", "test/a_crop.pgm"})
             self.assertLessEqual(d, 8)
-            # JSON report carries all 17 window hashes per image.
+            # JSON report carries all 35 window hashes per image.
             hashes = seg.to_dict()["hashes"]
-            self.assertTrue(all(len(v) == 17 for v in hashes.values()))
+            self.assertTrue(all(len(v) == 35 for v in hashes.values()))
 
 
 class TestBKTree(unittest.TestCase):
@@ -260,6 +280,27 @@ class TestIncrementalCache(unittest.TestCase):
             other = scan(root, method="ahash", threshold=10,
                          cache_path=cache)
             self.assertEqual((other.cache_hits, other.cache_misses), (0, 3))
+
+    def test_stale_ladder_cache_recomputes(self):
+        # A cache written by an older segment ladder (17 hashes per
+        # image, pre-v0.4) must never be reused as if it were the
+        # current 35-window ladder: length mismatch -> recompute.
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            cache = os.path.join(root, "cache.json")
+            scan(root, method="segment", threshold=8, cache_path=cache)
+            with open(cache, encoding="utf-8") as fh:
+                data = json.load(fh)
+            for entry in data["entries"].values():
+                entry["hashes"] = entry["hashes"][:17]
+            with open(cache, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            report = scan(root, method="segment", threshold=8,
+                          cache_path=cache)
+            self.assertEqual((report.cache_hits, report.cache_misses),
+                             (0, 3))
+            self.assertTrue(all(len(r.segment_hashes) == 35
+                                for r in report.records))
 
 
 if __name__ == "__main__":

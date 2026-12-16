@@ -74,22 +74,28 @@ Sinh tự động bằng `benchmarks/bench.py` (seed cố định, chạy lại 
 
 ## 2. Chống crop/reframe: pHash toàn cục vs segment hash
 
-Segment hash = 17 cửa sổ (toàn ảnh + tâm 4 thang + 4 góc × 3 thang), khoảng cách = min trên mọi cặp cửa sổ. Tỉ lệ crop trong benchmark cố ý nằm *giữa* các thang cửa sổ (0,88/0,76/0,64/0,52) để không cửa sổ nào khớp đúng biến đổi.
+Segment hash = 35 cửa sổ (toàn ảnh + tâm 4 thang + 4 góc × 3 thang + 6 dải cạnh ngang/dọc × 3 thang 0,88/0,76/0,64), khoảng cách = min trên mọi cặp cửa sổ. Tỉ lệ crop trong benchmark cố ý nằm *giữa* các thang cửa sổ (0,88/0,76/0,64/0,52) để không cửa sổ nào khớp đúng biến đổi.
 
 | Biến đổi crop | pHash toàn cục: TB / recall@10 | Segment: TB / recall@8 |
 |---|---|---|
 | center_crop78 | 22.8 / 0.000 | 2.0 / 1.000 |
-| center_crop66 | 28.5 / 0.000 | 2.3 / 1.000 |
-| center_crop59 | 31.2 / 0.000 | 3.2 / 1.000 |
-| corner_crop78 | 33.8 / 0.000 | 5.8 / 0.917 |
-| cornerBR_crop74 | 33.4 / 0.000 | 3.2 / 1.000 |
-| offcenter_crop | 26.2 / 0.000 | 7.0 / 0.767 |
-| wide_crop | 18.1 / 0.067 | 8.1 / 0.667 |
-| crop_shift | 12.3 / 0.333 | 7.1 / 0.817 |
+| center_crop66 | 28.5 / 0.000 | 2.2 / 1.000 |
+| center_crop59 | 31.2 / 0.000 | 3.1 / 1.000 |
+| corner_crop78 | 33.8 / 0.000 | 4.9 / 1.000 |
+| cornerBR_crop74 | 33.4 / 0.000 | 3.1 / 1.000 |
+| offcenter_crop | 26.2 / 0.000 | 6.2 / 0.883 |
+| wide_crop | 18.1 / 0.067 | 1.0 / 1.000 |
+| wide_top70 | 27.4 / 0.000 | 3.4 / 1.000 |
+| wide_bottom70 | 28.2 / 0.000 | 3.0 / 1.000 |
+| wide_center59 | 28.6 / 0.000 | 4.0 / 1.000 |
+| tall_center75 | 18.8 / 0.000 | 0.8 / 1.000 |
+| tall_left70 | 28.0 / 0.000 | 3.1 / 1.000 |
+| tall_right70 | 27.2 / 0.000 | 3.3 / 1.000 |
+| crop_shift | 12.3 / 0.333 | 2.6 / 1.000 |
 
-Cặp ảnh khác nhau (1,770 cặp): pHash toàn cục TB 31.6, nhỏ nhất 16, FPR@10 = 0.0000; segment TB 17.4, nhỏ nhất 6, FPR@8 = 0.0011, FPR@10 = 0.0102.
+Cặp ảnh khác nhau (1,770 cặp): pHash toàn cục TB 31.6, nhỏ nhất 16, FPR@10 = 0.0000; segment TB 15.9, nhỏ nhất 6, FPR@8 = 0.0034, FPR@10 = 0.0192.
 
-Chi phí hash mỗi ảnh (96×96, Python thuần): pHash 6.7 ms, segment 118.3 ms (~18×). Đổi lại, crop tâm/góc mà pHash toàn cục bỏ sót hoàn toàn (recall 0) được segment bắt gần như trọn ở ngưỡng 8; cái giá là FPR@8 tăng từ 0 lên ~0,001 và ngưỡng segment nên giữ ≤ 8. Crop lệch tâm mạnh và crop đổi tỉ lệ khung (wide) vẫn là giới hạn thật: recall@8 chỉ ~0,6–0,75.
+Chi phí hash mỗi ảnh (96×96, Python thuần): pHash 9.3 ms, segment 326.2 ms (~35×). Đổi lại, crop tâm/góc mà pHash toàn cục bỏ sót hoàn toàn (recall 0) được segment bắt gần như trọn ở ngưỡng 8; cái giá là FPR@8 tăng từ 0 lên ~0,003 và ngưỡng segment nên giữ ≤ 8. Từ v0.4, dải cạnh (edge strips) xử lý crop đổi tỉ lệ khung wide/tall và crop sát một cạnh — trước đây recall@8 chỉ 0,05–0,65, nay 1,000 ở các tỉ lệ giữa-thang trong bảng trên; crop lệch tâm mạnh vẫn là giới hạn thật còn lại.
 
 ## 3. Tìm kiếm gần trùng: brute force vs BK-tree vs multi-index hashing
 
@@ -97,9 +103,9 @@ Hash ngẫu nhiên 64-bit, truy vấn bán kính 10, đếm số lần tính kho
 
 | n | Brute force | BK-tree | Multi-index | MI giảm so với brute | Thời gian MI | Thời gian brute |
 |---|---|---|---|---|---|---|
-| 1,100 | 1,100 | 897.6 | 10.2 | 108× | 39.9 ms | 191.7 ms |
-| 5,500 | 5,500 | 4221.5 | 47.0 | 117× | 49.8 ms | 962.9 ms |
-| 22,000 | 22,000 | 16158.5 | 184.1 | 119× | 90.1 ms | 3772.7 ms |
+| 1,100 | 1,100 | 897.6 | 10.2 | 108× | 51.9 ms | 180.2 ms |
+| 5,500 | 5,500 | 4221.5 | 47.0 | 117× | 64.3 ms | 867.4 ms |
+| 22,000 | 22,000 | 16158.5 | 184.1 | 119× | 117.6 ms | 3573.9 ms |
 
 Cả BK-tree và multi-index đều được đối chiếu khớp 100% với brute force trong chính benchmark này (assert): đây là tìm kiếm chính xác, không xấp xỉ.
 

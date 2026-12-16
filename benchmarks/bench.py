@@ -82,8 +82,9 @@ def crop_robustness() -> list[str]:
     neg_s = [segment_distance(seg[i], seg[j])
              for i in range(N_IMAGES) for j in range(i + 1, N_IMAGES)]
     lines = ["## 2. Chống crop/reframe: pHash toàn cục vs segment hash", "",
-             "Segment hash = 17 cửa sổ (toàn ảnh + tâm 4 thang + 4 góc "
-             "× 3 thang), khoảng cách = min trên mọi cặp cửa sổ. "
+             "Segment hash = 35 cửa sổ (toàn ảnh + tâm 4 thang + 4 góc "
+             "× 3 thang + 6 dải cạnh ngang/dọc × 3 thang 0,88/0,76/0,64), "
+             "khoảng cách = min trên mọi cặp cửa sổ. "
              "Tỉ lệ crop trong benchmark cố ý nằm *giữa* các thang cửa "
              "sổ (0,88/0,76/0,64/0,52) để không cửa sổ nào khớp đúng "
              "biến đổi.", "",
@@ -115,9 +116,11 @@ def crop_robustness() -> list[str]:
               f"(~{seg_ms / glob_ms:.0f}×). Đổi lại, crop tâm/góc mà "
               "pHash toàn cục bỏ sót hoàn toàn (recall 0) được segment "
               "bắt gần như trọn ở ngưỡng 8; cái giá là FPR@8 tăng từ 0 "
-              "lên ~0,001 và ngưỡng segment nên giữ ≤ 8. Crop lệch tâm "
-              "mạnh và crop đổi tỉ lệ khung (wide) vẫn là giới hạn thật: "
-              "recall@8 chỉ ~0,6–0,75.", ""]
+              "lên ~0,003 và ngưỡng segment nên giữ ≤ 8. Từ v0.4, dải "
+              "cạnh (edge strips) xử lý crop đổi tỉ lệ khung wide/tall "
+              "và crop sát một cạnh — trước đây recall@8 chỉ 0,05–0,65, "
+              "nay 1,000 ở các tỉ lệ giữa-thang trong bảng trên; crop "
+              "lệch tâm mạnh vẫn là giới hạn thật còn lại.", ""]
     return lines
 
 
