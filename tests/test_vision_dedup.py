@@ -1,3 +1,4 @@
+import json
 import os
 import random
 import sys
@@ -202,6 +203,63 @@ class TestScan(unittest.TestCase):
             write_pgm(make_image(5), path)
             self.assertEqual(hash_image(path, "phash"),
                              hash_image(path, "phash"))
+
+
+class TestIncrementalCache(unittest.TestCase):
+    def _dataset(self, root):
+        for split in ("train", "test"):
+            os.makedirs(os.path.join(root, split))
+        base = make_image(31)
+        write_pgm(base, os.path.join(root, "train", "a.pgm"))
+        write_pgm(TRANSFORMS["brightness+25"](base, 1),
+                  os.path.join(root, "test", "a_copy.pgm"))
+        write_pgm(make_image(32), os.path.join(root, "train", "b.pgm"))
+
+    def test_second_scan_reuses_all_hashes(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            cache = os.path.join(root, "cache.json")
+            first = scan(root, method="segment", threshold=8,
+                         cache_path=cache)
+            self.assertEqual((first.cache_hits, first.cache_misses), (0, 3))
+            second = scan(root, method="segment", threshold=8,
+                          cache_path=cache)
+            self.assertEqual((second.cache_hits, second.cache_misses), (3, 0))
+            self.assertEqual(first.pairs, second.pairs)
+            self.assertEqual(first.leakage, second.leakage)
+            self.assertEqual(second.to_dict()["cache"]["hits"], 3)
+
+    def test_changed_and_deleted_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            cache = os.path.join(root, "cache.json")
+            scan(root, method="phash", threshold=10, cache_path=cache)
+            changed = os.path.join(root, "train", "b.pgm")
+            write_pgm(make_image(33), changed)
+            st = os.stat(changed)
+            os.utime(changed, ns=(st.st_atime_ns,
+                                  st.st_mtime_ns + 1_000_000_000))
+            os.remove(os.path.join(root, "test", "a_copy.pgm"))
+            report = scan(root, method="phash", threshold=10,
+                          cache_path=cache)
+            self.assertEqual((report.cache_hits, report.cache_misses), (1, 1))
+            with open(cache, encoding="utf-8") as fh:
+                entries = json.load(fh)["entries"]
+            self.assertEqual(sorted(entries),
+                             ["train/a.pgm", "train/b.pgm"])
+
+    def test_corrupt_or_wrong_method_cache_recomputes(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            cache = os.path.join(root, "cache.json")
+            with open(cache, "w", encoding="utf-8") as fh:
+                fh.write("{not json")
+            report = scan(root, method="phash", threshold=10,
+                          cache_path=cache)
+            self.assertEqual((report.cache_hits, report.cache_misses), (0, 3))
+            other = scan(root, method="ahash", threshold=10,
+                         cache_path=cache)
+            self.assertEqual((other.cache_hits, other.cache_misses), (0, 3))
 
 
 if __name__ == "__main__":
