@@ -7,10 +7,13 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "benchmarks"))
 
-from synth import TRANSFORMS, make_image, write_pgm          # noqa: E402
+from synth import (CROP_TRANSFORMS, TRANSFORMS, crop_frac,  # noqa: E402
+                   make_image, write_pgm)
 from vision_dedup.index import BKTree, MultiIndex, UnionFind            # noqa: E402
 from vision_dedup.cli import main as cli_main                # noqa: E402
-from vision_dedup.hashes import HASHERS, hamming, hash_image  # noqa: E402
+from vision_dedup.hashes import (HASHERS, SEGMENT_WINDOWS,  # noqa: E402
+                                 hamming, hash_image, phash,
+                                 segment_distance, segment_hashes)
 from vision_dedup.scan import scan                           # noqa: E402
 
 
@@ -42,6 +45,56 @@ class TestHashes(unittest.TestCase):
         img = make_image(3)
         for hasher in HASHERS.values():
             self.assertTrue(0 <= hasher(img) < 2 ** 64)
+
+
+class TestSegmentHash(unittest.TestCase):
+    def test_window_ladder_shape(self):
+        self.assertEqual(len(SEGMENT_WINDOWS), 17)
+        self.assertEqual(SEGMENT_WINDOWS[0], (0.0, 0.0, 1.0, 1.0))
+        self.assertEqual(len(segment_hashes(make_image(3))), 17)
+
+    def test_crops_stay_close_unlike_global(self):
+        # The v0.1 weak spot: a centre/corner crop moves the global
+        # pHash far beyond threshold, segment distance must stay <= 8.
+        for seed in (11, 12, 13):
+            img = make_image(seed)
+            seg = segment_hashes(img)
+            for name in ("center_crop78", "center_crop66",
+                         "corner_crop78", "cornerBR_crop74"):
+                cropped = CROP_TRANSFORMS[name](img, 1)
+                self.assertGreater(hamming(phash(img), phash(cropped)), 10,
+                                   f"{name} should fool global pHash")
+                self.assertLessEqual(
+                    segment_distance(seg, segment_hashes(cropped)), 8,
+                    f"seed={seed} {name}")
+
+    def test_different_images_stay_apart(self):
+        a = segment_hashes(make_image(1))
+        b = segment_hashes(make_image(2))
+        self.assertGreater(segment_distance(a, b), 8)
+
+    def test_segment_scan_finds_cropped_leakage(self):
+        with tempfile.TemporaryDirectory() as root:
+            for split in ("train", "test"):
+                os.makedirs(os.path.join(root, split))
+            base = make_image(31)
+            write_pgm(base, os.path.join(root, "train", "a.pgm"))
+            # Same image reframed (centre crop 78%) leaked into test:
+            # invisible to global pHash, caught by segment mode.
+            write_pgm(crop_frac(base, .11, .11, .89, .89),
+                      os.path.join(root, "test", "a_crop.pgm"))
+            write_pgm(make_image(32), os.path.join(root, "train", "b.pgm"))
+            write_pgm(make_image(33), os.path.join(root, "test", "c.pgm"))
+            glob = scan(root, method="phash", threshold=10)
+            self.assertEqual(glob.leakage, [])
+            seg = scan(root, method="segment", threshold=8)
+            self.assertEqual(len(seg.leakage), 1)
+            a, b, d = seg.leakage[0]
+            self.assertEqual({a, b}, {"train/a.pgm", "test/a_crop.pgm"})
+            self.assertLessEqual(d, 8)
+            # JSON report carries all 17 window hashes per image.
+            hashes = seg.to_dict()["hashes"]
+            self.assertTrue(all(len(v) == 17 for v in hashes.values()))
 
 
 class TestBKTree(unittest.TestCase):
