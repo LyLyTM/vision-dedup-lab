@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import List, Sequence
+from typing import List, Sequence, Tuple
 
 Matrix = List[List[float]]
 
@@ -131,11 +131,20 @@ def dhash(img: Matrix, size: int = 8) -> int:
     return _bits_to_int(bits)
 
 
+_COS_CACHE: dict[int, Matrix] = {}
+
+
+def _cos_table(n: int) -> Matrix:
+    if n not in _COS_CACHE:
+        _COS_CACHE[n] = [[math.cos((2 * x + 1) * u * math.pi / (2 * n))
+                          for x in range(n)] for u in range(n)]
+    return _COS_CACHE[n]
+
+
 def _dct2d(img: Matrix) -> Matrix:
     """2-D DCT-II (unnormalised) of a square matrix, separable."""
     n = len(img)
-    cos = [[math.cos((2 * x + 1) * u * math.pi / (2 * n)) for x in range(n)]
-           for u in range(n)]
+    cos = _cos_table(n)
 
     def dct1d(vec: Sequence[float]) -> List[float]:
         return [sum(vec[x] * cos[u][x] for x in range(n)) for u in range(n)]
@@ -170,3 +179,75 @@ def hamming(a: int, b: int) -> int:
 
 def format_hash(value: int) -> str:
     return f"{value:016x}"
+
+
+# ------------------------------------------------------------ segment hash
+# A single global hash is fragile under reframing: cropping an image to
+# 78% of its width moves its pHash ~21 bits away (measured, see
+# docs/benchmark-results.md), far beyond any usable threshold. Segment
+# hashing instead hashes a fixed ladder of windows — the full frame,
+# centre crops at 4 scales and corner crops at 3 scales (17 windows) —
+# and defines the distance between two images as the minimum Hamming
+# distance over all window pairs. If image B is a crop of image A, some
+# window of A frames almost the same content as B's full frame (or one
+# of B's windows), so that pair stays close even though the global
+# hashes diverge. The ladder spacing (0.12 in scale) was chosen by
+# sweeping window layouts on synthetic crops whose fractions deliberately
+# fall *between* ladder rungs, so the benchmark cannot be gamed by an
+# exact window match.
+#
+# Trade-off, also measured: 17 windows mean 289 window pairs per image
+# pair, so the minimum distance between unrelated images shrinks
+# (mean ~17 instead of ~32) and the false-positive rate at threshold 8
+# rises from 0 to ~0.0017. Use threshold <= 8 for segment mode, and
+# expect ~17x the hashing cost of a single global hash.
+def _center(frac: float) -> Tuple[float, float, float, float]:
+    m = (1.0 - frac) / 2.0
+    return (m, m, 1.0 - m, 1.0 - m)
+
+
+def _corners(frac: float) -> List[Tuple[float, float, float, float]]:
+    f = frac
+    return [(0.0, 0.0, f, f), (1.0 - f, 0.0, 1.0, f),
+            (0.0, 1.0 - f, f, 1.0), (1.0 - f, 1.0 - f, 1.0, 1.0)]
+
+
+#: Window ladder as (x0, y0, x1, y1) fractions of width/height.
+SEGMENT_WINDOWS: Tuple[Tuple[float, float, float, float], ...] = tuple(
+    [(0.0, 0.0, 1.0, 1.0)]
+    + [_center(f) for f in (0.88, 0.76, 0.64, 0.52)]
+    + _corners(0.88) + _corners(0.76) + _corners(0.64)
+)
+
+
+def crop_fraction(img: Matrix, x0: float, y0: float,
+                  x1: float, y1: float) -> Matrix:
+    """Crop to fractional bounds (0..1 of width/height), at least 1x1."""
+    h = len(img)
+    w = len(img[0]) if h else 0
+    if w == 0 or h == 0:
+        raise ValueError("empty image")
+    ix0 = min(w - 1, max(0, int(x0 * w)))
+    iy0 = min(h - 1, max(0, int(y0 * h)))
+    ix1 = min(w, max(ix0 + 1, int(round(x1 * w))))
+    iy1 = min(h, max(iy0 + 1, int(round(y1 * h))))
+    return [row[ix0:ix1] for row in img[iy0:iy1]]
+
+
+def segment_hashes(img: Matrix, method: str = "phash") -> Tuple[int, ...]:
+    """Hash every window of the ladder; returns len(SEGMENT_WINDOWS) ints."""
+    if method not in HASHERS:
+        raise ValueError(
+            f"unknown method {method!r}; choose from {sorted(HASHERS)}")
+    hasher = HASHERS[method]
+    return tuple(hasher(crop_fraction(img, *win)) for win in SEGMENT_WINDOWS)
+
+
+def segment_distance(a: Sequence[int], b: Sequence[int]) -> int:
+    """Minimum Hamming distance over all window pairs of two images."""
+    return min(hamming(x, y) for x in a for y in b)
+
+
+def hash_image_segments(path: str,
+                        method: str = "phash") -> Tuple[int, ...]:
+    return segment_hashes(load_grayscale(path), method)

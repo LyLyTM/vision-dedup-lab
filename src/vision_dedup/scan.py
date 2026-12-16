@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 from .index import MultiIndex, UnionFind
-from .hashes import format_hash, hash_image
+from .hashes import (format_hash, hash_image, hash_image_segments)
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp",
               ".pgm", ".ppm", ".tif", ".tiff"}
@@ -23,7 +23,8 @@ SPLIT_NAMES = {"train", "val", "valid", "validation", "test"}
 class ImageRecord:
     path: str          # path relative to the scanned root
     split: Optional[str]
-    hash_value: int
+    hash_value: int                       # global hash (first segment)
+    segment_hashes: Tuple[int, ...] = ()  # full ladder, segment mode
 
 
 @dataclass
@@ -46,7 +47,12 @@ class ScanReport:
             "image_count": len(self.records),
             "splits": {s: sum(1 for r in self.records if r.split == s)
                        for s in sorted({r.split for r in self.records if r.split})},
-            "hashes": {r.path: format_hash(r.hash_value) for r in self.records},
+            "hashes": {
+                r.path: ([format_hash(h) for h in r.segment_hashes]
+                         if r.segment_hashes
+                         else format_hash(r.hash_value))
+                for r in self.records
+            },
             "near_duplicate_pairs": [
                 {"a": a, "b": b, "distance": d,
                  "split_a": split_of.get(a), "split_b": split_of.get(b)}
@@ -110,6 +116,18 @@ def collect_images(root: str) -> List[str]:
 
 
 def scan(root: str, method: str = "phash", threshold: int = 10) -> ScanReport:
+    """Scan `root` for near-duplicates.
+
+    method: "ahash" | "dhash" | "phash" for a single global hash, or
+    "segment" for crop-resistant segment hashing (17 window pHashes per
+    image, distance = minimum over window pairs; threshold <= 8
+    recommended — see hashes.SEGMENT_WINDOWS for the measured trade-off).
+    Segment mode reuses the same exact multi-index: every window hash is
+    indexed under a sub-id, so candidate generation stays exact and a
+    pair is reported once, with its minimum window distance.
+    """
+    if method not in ("ahash", "dhash", "phash", "segment"):
+        raise ValueError(f"unknown method {method!r}")
     report = ScanReport(root=root, method=method, threshold=threshold)
     tree = MultiIndex()
     uf = UnionFind()
@@ -117,22 +135,38 @@ def scan(root: str, method: str = "phash", threshold: int = 10) -> ScanReport:
 
     for rel in collect_images(root):
         try:
-            value = hash_image(os.path.join(root, rel), method)
+            if method == "segment":
+                segments = hash_image_segments(os.path.join(root, rel))
+                value = segments[0]
+            else:
+                segments = ()
+                value = hash_image(os.path.join(root, rel), method)
         except Exception as exc:  # keep scanning; report the bad file
             report.errors.append((rel, str(exc)))
             continue
-        record = ImageRecord(path=rel, split=_split_of(rel), hash_value=value)
+        record = ImageRecord(path=rel, split=_split_of(rel),
+                             hash_value=value, segment_hashes=segments)
         report.records.append(record)
         by_path[rel] = record
         # Query before inserting so each unordered pair is emitted once.
-        for other, dist in tree.search(value, threshold):
+        # In segment mode several window pairs may hit the same image;
+        # keep only the minimum distance per other image.
+        best: Dict[str, int] = {}
+        query_hashes = segments if segments else (value,)
+        for q in query_hashes:
+            for sub_id, dist in tree.search(q, threshold):
+                other = sub_id.rsplit("#", 1)[0]
+                if other not in best or dist < best[other]:
+                    best[other] = dist
+        for other, dist in best.items():
             pair = (other, rel, dist)
             report.pairs.append(pair)
             uf.union(other, rel)
             other_split = by_path[other].split
             if record.split and other_split and record.split != other_split:
                 report.leakage.append(pair)
-        tree.add(value, rel)
+        for i, q in enumerate(query_hashes):
+            tree.add(q, f"{rel}#{i}")
 
     report.pairs.sort(key=lambda p: (p[2], p[0], p[1]))
     report.leakage.sort(key=lambda p: (p[2], p[0], p[1]))

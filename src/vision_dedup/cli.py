@@ -5,7 +5,8 @@ import argparse
 import json
 import sys
 
-from .hashes import format_hash, hamming, hash_image
+from .hashes import (format_hash, hamming, hash_image,
+                     hash_image_segments, segment_distance)
 from .scan import scan
 
 
@@ -19,10 +20,13 @@ def main(argv: list[str] | None = None) -> int:
 
     p_scan = sub.add_parser("scan", help="quét một thư mục dataset")
     p_scan.add_argument("root")
-    p_scan.add_argument("--method", choices=["ahash", "dhash", "phash"],
-                        default="phash")
-    p_scan.add_argument("--threshold", type=int, default=10,
-                        help="ngưỡng Hamming tối đa để coi là gần trùng (0..64)")
+    p_scan.add_argument("--method",
+                        choices=["ahash", "dhash", "phash", "segment"],
+                        default="phash",
+                        help="segment = hash theo cửa sổ, chống crop/reframe")
+    p_scan.add_argument("--threshold", type=int, default=None,
+                        help="ngưỡng Hamming tối đa để coi là gần trùng "
+                             "(mặc định 10; segment: 8)")
     p_scan.add_argument("--format", choices=["md", "json"], default="md")
     p_scan.add_argument("--output", help="ghi báo cáo ra file thay vì stdout")
     p_scan.add_argument("--fail-on-leakage", action="store_true",
@@ -30,12 +34,23 @@ def main(argv: list[str] | None = None) -> int:
 
     p_hash = sub.add_parser("hash", help="tính hash của một hoặc hai ảnh")
     p_hash.add_argument("images", nargs="+")
-    p_hash.add_argument("--method", choices=["ahash", "dhash", "phash"],
+    p_hash.add_argument("--method",
+                        choices=["ahash", "dhash", "phash", "segment"],
                         default="phash")
 
     args = parser.parse_args(argv)
 
     if args.command == "hash":
+        if args.method == "segment":
+            seg_values = []
+            for path in args.images:
+                segs = hash_image_segments(path)
+                seg_values.append(segs)
+                print(" ".join(format_hash(h) for h in segs) + f"  {path}")
+            if len(seg_values) == 2:
+                print("segment distance (min over window pairs): "
+                      f"{segment_distance(seg_values[0], seg_values[1])}")
+            return 0
         values = []
         for path in args.images:
             value = hash_image(path, args.method)
@@ -45,9 +60,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"hamming distance: {hamming(values[0], values[1])}")
         return 0
 
-    if not 0 <= args.threshold <= 64:
+    threshold = args.threshold
+    if threshold is None:
+        threshold = 8 if args.method == "segment" else 10
+    if not 0 <= threshold <= 64:
         parser.error("--threshold phải nằm trong 0..64")
-    report = scan(args.root, method=args.method, threshold=args.threshold)
+    report = scan(args.root, method=args.method, threshold=threshold)
     text = (json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
             if args.format == "json" else report.to_markdown())
     if args.output:
