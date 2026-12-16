@@ -14,9 +14,10 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from synth import TRANSFORMS, make_image          # noqa: E402
+from synth import CROP_TRANSFORMS, TRANSFORMS, make_image  # noqa: E402
 from vision_dedup.index import BKTree, MultiIndex            # noqa: E402
-from vision_dedup.hashes import HASHERS, hamming  # noqa: E402
+from vision_dedup.hashes import (HASHERS, hamming, phash,  # noqa: E402
+                                 segment_distance, segment_hashes)
 
 N_IMAGES = 60
 THRESHOLDS = [4, 6, 8, 10, 12]
@@ -67,8 +68,61 @@ def robustness() -> list[str]:
     return lines
 
 
+def crop_robustness() -> list[str]:
+    """Global pHash vs segment hash under reframing (the v0.1 weak spot)."""
+    bases = [make_image(seed=1000 + i) for i in range(N_IMAGES)]
+    t0 = time.perf_counter()
+    seg = [segment_hashes(im) for im in bases]
+    seg_ms = (time.perf_counter() - t0) / N_IMAGES * 1000
+    t0 = time.perf_counter()
+    glob = [phash(im) for im in bases]
+    glob_ms = (time.perf_counter() - t0) / N_IMAGES * 1000
+    neg_g = [hamming(glob[i], glob[j])
+             for i in range(N_IMAGES) for j in range(i + 1, N_IMAGES)]
+    neg_s = [segment_distance(seg[i], seg[j])
+             for i in range(N_IMAGES) for j in range(i + 1, N_IMAGES)]
+    lines = ["## 2. Chống crop/reframe: pHash toàn cục vs segment hash", "",
+             "Segment hash = 17 cửa sổ (toàn ảnh + tâm 4 thang + 4 góc "
+             "× 3 thang), khoảng cách = min trên mọi cặp cửa sổ. "
+             "Tỉ lệ crop trong benchmark cố ý nằm *giữa* các thang cửa "
+             "sổ (0,88/0,76/0,64/0,52) để không cửa sổ nào khớp đúng "
+             "biến đổi.", "",
+             "| Biến đổi crop | pHash toàn cục: TB / recall@10 | "
+             "Segment: TB / recall@8 |",
+             "|---|---|---|"]
+    for name, fn in CROP_TRANSFORMS.items():
+        dg, ds = [], []
+        for i, im in enumerate(bases):
+            cropped = fn(im, 5000 + i)
+            dg.append(hamming(glob[i], phash(cropped)))
+            ds.append(segment_distance(seg[i], segment_hashes(cropped)))
+        lines.append(
+            f"| {name} | {statistics.mean(dg):.1f} / "
+            f"{sum(d <= 10 for d in dg) / len(dg):.3f} | "
+            f"{statistics.mean(ds):.1f} / "
+            f"{sum(d <= 8 for d in ds) / len(ds):.3f} |")
+    lines += ["",
+              f"Cặp ảnh khác nhau ({len(neg_g):,} cặp): pHash toàn cục "
+              f"TB {statistics.mean(neg_g):.1f}, nhỏ nhất {min(neg_g)}, "
+              f"FPR@10 = {sum(d <= 10 for d in neg_g) / len(neg_g):.4f}; "
+              f"segment TB {statistics.mean(neg_s):.1f}, nhỏ nhất "
+              f"{min(neg_s)}, FPR@8 = "
+              f"{sum(d <= 8 for d in neg_s) / len(neg_s):.4f}, FPR@10 = "
+              f"{sum(d <= 10 for d in neg_s) / len(neg_s):.4f}.",
+              "",
+              f"Chi phí hash mỗi ảnh (96×96, Python thuần): pHash "
+              f"{glob_ms:.1f} ms, segment {seg_ms:.1f} ms "
+              f"(~{seg_ms / glob_ms:.0f}×). Đổi lại, crop tâm/góc mà "
+              "pHash toàn cục bỏ sót hoàn toàn (recall 0) được segment "
+              "bắt gần như trọn ở ngưỡng 8; cái giá là FPR@8 tăng từ 0 "
+              "lên ~0,001 và ngưỡng segment nên giữ ≤ 8. Crop lệch tâm "
+              "mạnh và crop đổi tỉ lệ khung (wide) vẫn là giới hạn thật: "
+              "recall@8 chỉ ~0,6–0,75.", ""]
+    return lines
+
+
 def search_speed() -> list[str]:
-    lines = ["## 2. Tìm kiếm gần trùng: brute force vs BK-tree vs "
+    lines = ["## 3. Tìm kiếm gần trùng: brute force vs BK-tree vs "
              "multi-index hashing", "",
               "Hash ngẫu nhiên 64-bit, truy vấn bán kính 10, "
               "đếm số lần tính khoảng cách Hamming để kiểm chứng.", "",
@@ -136,6 +190,7 @@ def main() -> None:
              "chạy lại được). Ảnh tổng hợp xác định theo seed; số liệu "
              "mang tính so sánh tương đối giữa các phương pháp.", ""]
     lines += robustness()
+    lines += crop_robustness()
     lines += search_speed()
     text = "\n".join(lines)
     out = os.path.join(os.path.dirname(__file__), "..", "docs",

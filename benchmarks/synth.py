@@ -87,3 +87,26 @@ def write_pgm(img: Matrix, path: str) -> None:
         fh.write(f"P5\n{w} {h}\n255\n".encode("ascii"))
         fh.write(bytes(int(round(min(255.0, max(0.0, v))))
                        for row in img for v in row))
+
+
+def crop_frac(img: Matrix, x0: float, y0: float,
+              x1: float, y1: float) -> Matrix:
+    """Crop to fractional bounds — a real reframe, size shrinks."""
+    h, w = len(img), len(img[0])
+    return [row[int(x0 * w):int(round(x1 * w))]
+            for row in img[int(y0 * h):int(round(y1 * h))]]
+
+
+# Crop fractions deliberately fall BETWEEN the segment-hash window
+# ladder rungs (0.88/0.76/0.64/0.52), so no window matches a transform
+# exactly and the benchmark measures genuine interpolation robustness.
+CROP_TRANSFORMS = {
+    "center_crop78": lambda im, s: crop_frac(im, .11, .11, .89, .89),
+    "center_crop66": lambda im, s: crop_frac(im, .17, .17, .83, .83),
+    "center_crop59": lambda im, s: crop_frac(im, .205, .205, .795, .795),
+    "corner_crop78": lambda im, s: crop_frac(im, 0, 0, .78, .78),
+    "cornerBR_crop74": lambda im, s: crop_frac(im, .26, .26, 1, 1),
+    "offcenter_crop": lambda im, s: crop_frac(im, .18, .04, .93, .79),
+    "wide_crop": lambda im, s: crop_frac(im, 0, .125, 1, .875),
+    "crop_shift": lambda im, s: crop_shift(im),
+}
