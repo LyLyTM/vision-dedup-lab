@@ -7,6 +7,7 @@ A near-duplicate pair spanning two different splits is reported as
 """
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -37,6 +38,9 @@ class ScanReport:
     clusters: List[List[str]] = field(default_factory=list)
     leakage: List[Tuple[str, str, int]] = field(default_factory=list)
     errors: List[Tuple[str, str]] = field(default_factory=list)
+    cache_path: Optional[str] = None
+    cache_hits: int = 0    # hashes reused from the incremental cache
+    cache_misses: int = 0  # hashes actually computed this scan
 
     def to_dict(self) -> dict:
         split_of = {r.path: r.split for r in self.records}
@@ -65,6 +69,9 @@ class ScanReport:
                 for a, b, d in self.leakage
             ],
             "errors": [{"path": p, "error": e} for p, e in self.errors],
+            "cache": ({"path": self.cache_path, "hits": self.cache_hits,
+                       "misses": self.cache_misses}
+                      if self.cache_path else None),
         }
 
     def to_markdown(self) -> str:
@@ -79,7 +86,12 @@ class ScanReport:
             f"- Cặp gần trùng / near-duplicate pairs: {len(self.pairs)}",
             f"- Cụm trùng / clusters: {len(self.clusters)}",
             f"- **Rò rỉ giữa các split / leakage pairs: {len(self.leakage)}**",
-            "",
+        ]
+        if self.cache_path:
+            lines.append(f"- Cache tăng dần / incremental cache: "
+                         f"{self.cache_hits} dùng lại, "
+                         f"{self.cache_misses} tính mới (`{self.cache_path}`)")
+        lines += ["",
         ]
         if self.leakage:
             lines += ["## ⚠️ Rò rỉ train/val/test", "",
@@ -115,7 +127,44 @@ def collect_images(root: str) -> List[str]:
     return sorted(found)
 
 
-def scan(root: str, method: str = "phash", threshold: int = 10) -> ScanReport:
+CACHE_VERSION = 1
+
+
+def _load_cache(cache_path: Optional[str], method: str) -> dict:
+    """Read the incremental hash cache; anything unusable -> empty.
+
+    A cache is an optimization, never a source of truth: a missing,
+    corrupt, or method-mismatched file simply means "recompute".
+    """
+    if not cache_path:
+        return {}
+    try:
+        with open(cache_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if (not isinstance(data, dict) or data.get("version") != CACHE_VERSION
+            or data.get("method") != method
+            or not isinstance(data.get("entries"), dict)):
+        return {}
+    return data["entries"]
+
+
+def _save_cache(cache_path: str, method: str, entries: dict) -> None:
+    """Write the cache atomically (tmp file + rename in same folder)."""
+    parent = os.path.dirname(os.path.abspath(cache_path))
+    os.makedirs(parent, exist_ok=True)
+    tmp = cache_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"version": CACHE_VERSION, "method": method,
+                   "entries": entries}, fh, ensure_ascii=False,
+                   indent=1, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, cache_path)
+
+
+def scan(root: str, method: str = "phash", threshold: int = 10,
+         cache_path: Optional[str] = None) -> ScanReport:
     """Scan `root` for near-duplicates.
 
     method: "ahash" | "dhash" | "phash" for a single global hash, or
@@ -125,22 +174,53 @@ def scan(root: str, method: str = "phash", threshold: int = 10) -> ScanReport:
     Segment mode reuses the same exact multi-index: every window hash is
     indexed under a sub-id, so candidate generation stays exact and a
     pair is reported once, with its minimum window distance.
+
+    With `cache_path`, hashes are cached in a JSON file keyed by relative
+    path + file size + mtime (ns): re-scanning an unchanged dataset only
+    stats files instead of decoding/hashing them, and only new or changed
+    files are recomputed. Entries for deleted/unreadable files are
+    pruned. The cache is per-method; switching method recomputes.
+    Note the usual mtime caveat: a file rewritten with identical size
+    *and* restored mtime would be treated as unchanged.
     """
     if method not in ("ahash", "dhash", "phash", "segment"):
         raise ValueError(f"unknown method {method!r}")
-    report = ScanReport(root=root, method=method, threshold=threshold)
+    report = ScanReport(root=root, method=method, threshold=threshold,
+                        cache_path=cache_path)
+    old_entries = _load_cache(cache_path, method)
+    new_entries: dict = {}
     tree = MultiIndex()
     uf = UnionFind()
     by_path: Dict[str, ImageRecord] = {}
 
     for rel in collect_images(root):
+        full = os.path.join(root, rel)
         try:
-            if method == "segment":
-                segments = hash_image_segments(os.path.join(root, rel))
-                value = segments[0]
+            st = os.stat(full)
+            cached = old_entries.get(rel)
+            hashes = None
+            if (isinstance(cached, dict)
+                    and cached.get("size") == st.st_size
+                    and cached.get("mtime_ns") == st.st_mtime_ns
+                    and isinstance(cached.get("hashes"), list)
+                    and cached["hashes"]):
+                try:
+                    hashes = tuple(int(h, 16) for h in cached["hashes"])
+                except (TypeError, ValueError):
+                    hashes = None
+            if hashes is not None and (method != "segment"
+                                       or len(hashes) > 1):
+                report.cache_hits += 1
             else:
-                segments = ()
-                value = hash_image(os.path.join(root, rel), method)
+                hashes = (hash_image_segments(full) if method == "segment"
+                          else (hash_image(full, method),))
+                report.cache_misses += 1
+            if cache_path:
+                new_entries[rel] = {
+                    "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                    "hashes": [format_hash(h) for h in hashes]}
+            segments = hashes if method == "segment" else ()
+            value = hashes[0]
         except Exception as exc:  # keep scanning; report the bad file
             report.errors.append((rel, str(exc)))
             continue
@@ -171,4 +251,6 @@ def scan(root: str, method: str = "phash", threshold: int = 10) -> ScanReport:
     report.pairs.sort(key=lambda p: (p[2], p[0], p[1]))
     report.leakage.sort(key=lambda p: (p[2], p[0], p[1]))
     report.clusters = sorted(uf.groups(), key=lambda g: (-len(g), g))
+    if cache_path:
+        _save_cache(cache_path, method, new_entries)
     return report

@@ -29,6 +29,9 @@ def main(argv: list[str] | None = None) -> int:
                              "(mặc định 10; segment: 8)")
     p_scan.add_argument("--format", choices=["md", "json"], default="md")
     p_scan.add_argument("--output", help="ghi báo cáo ra file thay vì stdout")
+    p_scan.add_argument("--cache", metavar="PATH",
+                        help="cache hash tăng dần (JSON): quét lại chỉ "
+                             "tính file mới/đổi, file cũ dùng lại hash")
     p_scan.add_argument("--fail-on-leakage", action="store_true",
                         help="thoát mã 2 nếu phát hiện rò rỉ (dùng cho CI)")
 
@@ -65,7 +68,8 @@ def main(argv: list[str] | None = None) -> int:
         threshold = 8 if args.method == "segment" else 10
     if not 0 <= threshold <= 64:
         parser.error("--threshold phải nằm trong 0..64")
-    report = scan(args.root, method=args.method, threshold=threshold)
+    report = scan(args.root, method=args.method, threshold=threshold,
+                  cache_path=args.cache)
     text = (json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
             if args.format == "json" else report.to_markdown())
     if args.output:
