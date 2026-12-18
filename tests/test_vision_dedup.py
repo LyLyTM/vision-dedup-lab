@@ -43,6 +43,7 @@ from vision_dedup.sampling import (stratified_review_sample,  # noqa: E402
                                    weighted_to_markdown)
 from vision_dedup.neural import (PRESETS, OnnxEmbedder,  # noqa: E402
                                  cosine_distance, cosine_similarity,
+                                 distance_label_sweep,
                                  load_embeddings, nearest_neighbours,
                                  normalize_vector, pairs_below_threshold,
                                  save_embeddings)
@@ -3077,6 +3078,50 @@ class NeuralEmbeddingTest(unittest.TestCase):
             self.assertEqual(payload["model"], "clip-vit-b32")
             self.assertEqual(len(payload["pairs"]), 1)
             self.assertEqual(payload["pairs"][0]["a"], "a")
+
+
+class DistanceLabelSweepTest(unittest.TestCase):
+    """v0.33: threshold sweep with implied duplicates + touched queries."""
+
+    def test_counts_rate_implied_and_touched(self):
+        dist = [0.05, 0.10, 0.10, 0.30, 0.80]
+        same = [True, True, False, False, True]
+        queries = ["a", "a", "b", "b", "c"]
+        rows = distance_label_sweep(dist, same, [0.10, 0.01, 1.0],
+                                    base_rate=0.005,
+                                    query_ids=queries)
+        # rows keep the caller's threshold order, ties at 0.10 both kept
+        self.assertEqual([r.threshold for r in rows], [0.10, 0.01, 1.0])
+        self.assertEqual((rows[0].pairs, rows[0].same_label), (3, 2))
+        self.assertAlmostEqual(rows[0].rate, 2 / 3)
+        self.assertAlmostEqual(rows[0].implied,
+                               (2 / 3 - 0.005) / 0.995)
+        self.assertLess(rows[0].ci_low, rows[0].implied)
+        self.assertGreater(rows[0].ci_high, rows[0].implied)
+        self.assertEqual(rows[0].queries_touched, 2)
+        self.assertEqual((rows[2].pairs, rows[2].same_label), (5, 3))
+        self.assertEqual(rows[2].queries_touched, 3)
+
+    def test_empty_kept_set_is_none_not_zero(self):
+        rows = distance_label_sweep([0.5], [True], [0.1],
+                                    base_rate=0.1)
+        self.assertEqual(rows[0].pairs, 0)
+        self.assertIsNone(rows[0].rate)
+        self.assertIsNone(rows[0].implied)
+        self.assertIsNone(rows[0].queries_touched)
+
+    def test_validation(self):
+        with self.assertRaises(ValueError):
+            distance_label_sweep([0.1], [True, False], [0.2], 0.1)
+        with self.assertRaises(ValueError):
+            distance_label_sweep([float("nan")], [True], [0.2], 0.1)
+        with self.assertRaises(ValueError):
+            distance_label_sweep([0.1], [True], [float("inf")], 0.1)
+        with self.assertRaises(ValueError):
+            distance_label_sweep([0.1], [True], [0.2], 1.0)
+        with self.assertRaises(ValueError):
+            distance_label_sweep([0.1], [True], [0.2], 0.1,
+                                 query_ids=["a", "b"])
 
 
 class NeuralVerifierWiringTest(unittest.TestCase):

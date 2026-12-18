@@ -36,10 +36,15 @@ and vice versa) where the two families actually differ.
 """
 from __future__ import annotations
 
+import bisect
 import json
 import math
 import os
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from typing import (Dict, Iterable, List, Mapping, Optional, Sequence,
+                    Tuple)
+
+from .thresholds import implied_duplicate_fraction
 
 # Preprocessing presets: (input_size, mean, std, output_kind).
 # output_kind "image_embeds": the graph already returns one vector per
@@ -160,6 +165,106 @@ def pairs_below_threshold(
                 pairs.append((a, b, dist))
     pairs.sort(key=lambda p: (p[2], p[0], p[1]))
     return pairs
+
+
+@dataclass(frozen=True)
+class LabelSweepRow:
+    """One threshold of :func:`distance_label_sweep`.
+
+    ``rate``/``implied``/``ci_*`` are ``None`` when no pair passes
+    the threshold: an empty kept set has no same-label rate, and
+    reporting 0.0 would read as "all collisions" instead of "no
+    evidence".  ``queries_touched`` is ``None`` unless query ids
+    were supplied.
+    """
+
+    threshold: float
+    pairs: int
+    same_label: int
+    rate: Optional[float]
+    implied: Optional[float]
+    ci_low: Optional[float]
+    ci_high: Optional[float]
+    queries_touched: Optional[int]
+
+
+def distance_label_sweep(
+        distances: Sequence[float],
+        same_label: Sequence[bool],
+        thresholds: Sequence[float],
+        base_rate: float,
+        query_ids: Optional[Sequence[object]] = None,
+) -> List[LabelSweepRow]:
+    """Same-label rate + implied duplicates vs a distance cut-off.
+
+    The cross-split threshold sweep of the v0.31/v0.33 benchmarks as
+    a reusable instrument: for each threshold, keep pairs with
+    ``distance <= threshold`` and report how many, how many share a
+    label, the implied-duplicate estimate with its Wilson interval
+    (``thresholds.implied_duplicate_fraction``), and -- when
+    ``query_ids`` is given -- how many distinct queries the kept
+    pairs touch (the leakage-relevant count: one val image with 50
+    close train neighbours is one leaked image, not fifty).
+
+    Same-label is a proxy, not ground truth: a true duplicate
+    shares a label only if the labelling is consistent, and
+    v0.24 found all 27 exact Tiny ImageNet duplicates carried
+    different labels, so on such data ``implied`` is a lower bound
+    at best.  Thresholds may be given in any order; rows come back
+    in the order given.  Distances must be finite; a NaN distance
+    is refused rather than silently never passing a cut-off.
+    """
+    dist = [float(d) for d in distances]
+    same = [bool(s) for s in same_label]
+    if len(dist) != len(same):
+        raise ValueError(
+            f"distances/same_label lệch độ dài {len(dist)} != "
+            f"{len(same)} / length mismatch")
+    if any(not math.isfinite(d) for d in dist):
+        raise ValueError("distance chứa NaN/inf / non-finite distance")
+    if query_ids is not None and len(query_ids) != len(dist):
+        raise ValueError(
+            f"query_ids lệch độ dài {len(query_ids)} != {len(dist)} "
+            "/ length mismatch")
+    if not 0.0 <= base_rate < 1.0:
+        raise ValueError(f"base_rate phải trong [0, 1), got {base_rate}")
+    # One sorted pass with prefix sums, so a 10M-pair cross-split
+    # matrix sweeps in O(n log n) instead of O(n * thresholds).
+    order = sorted(range(len(dist)), key=lambda i: dist[i])
+    sorted_dist = [dist[i] for i in order]
+    prefix_same = [0]
+    for i in order:
+        prefix_same.append(prefix_same[-1] + same[i])
+    thr_list = []
+    for thr in thresholds:
+        thr = float(thr)
+        if not math.isfinite(thr):
+            raise ValueError(f"threshold không hữu hạn / {thr}")
+        thr_list.append(thr)
+    touched_at: Dict[int, int] = {}
+    if query_ids is not None:
+        seen: set = set()
+        pos = 0
+        for count in sorted({bisect.bisect_right(sorted_dist, t)
+                             for t in thr_list}):
+            while pos < count:
+                seen.add(query_ids[order[pos]])
+                pos += 1
+            touched_at[count] = len(seen)
+    rows: List[LabelSweepRow] = []
+    for thr in thr_list:
+        count = bisect.bisect_right(sorted_dist, thr)
+        n_same = prefix_same[count]
+        touched = touched_at[count] if query_ids is not None else None
+        if not count:
+            rows.append(LabelSweepRow(thr, 0, 0, None, None, None,
+                                      None, touched))
+            continue
+        est = implied_duplicate_fraction(n_same, count, base_rate)
+        rows.append(LabelSweepRow(
+            thr, count, n_same, est.rate, est.implied,
+            est.ci_low, est.ci_high, touched))
+    return rows
 
 
 def save_embeddings(path: str,

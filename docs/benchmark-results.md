@@ -615,3 +615,26 @@ Xuyên split: NN cùng nhãn pHash 0,206 (trung vị NN 16 bit), CLIP 0,866 (0,0
 Thiếu embedding DINO ngẫu nhiên (20 lần rút, seed 20261218, AP trung bình): thiếu 10/30/50% — neural thiếu-xếp-cuối 0,887/0,801/0,707; hybrid có-embedding-theo-neural + thiếu-theo-RRF-cổ-điển 0,887/0,803/0,715; RRF w=3 chỉ cặp đủ 0,846/0,774/0,692; bỏ neural (RRF cổ điển) 0,696.
 
 Đọc kết quả: fusion với tín hiệu cổ điển yếu hơn hẳn chỉ loãng neural, trọng số càng lớn càng tiệm cận DINO đơn nên mặc định RRF trọng số neural 5 và khuyến nghị `order="neural"` khi có embedding; hai encoder ngang tầm (CLIP+DINO) fusion ngang AP nhưng ngân sách recall tốt hơn; gate cascade không đổi AP vì đầu hàng đợi neural đã toàn cùng nhãn; thiếu embedding suy giảm êm, hybrid thiếu-xếp-cuối-theo-RRF tốt nhất nên được nối làm `order="neural"`. Giới hạn: proxy cùng nhãn, một tập con, int8.
+
+## 26. Neural CLIP/DINO trên Tiny ImageNet (v0.33)
+
+`benchmarks/bench_neural_tiny.py`: đúng tập con 1.000 val × 10.000 train (stride 10/10) của v0.24/v0.29, embedding CLIP/DINO từ cache (model ONNX int8 như v0.31), planted 300 nguồn val × 8 biến đổi, băm thang mở rộng 76 cửa sổ 11.000 ảnh 825 giây (75,0 ms/ảnh), tìm kiếm chính xác 659.253.486 evals/840 giây. Băm và tìm kiếm checkpoint theo khối (`--time-budget`, khối 250 ảnh/50 val) nên benchmark chạy qua nhiều lần gọi ngắn; tìm kiếm theo khối dùng cùng MultiIndex như `segment_match_search`, kiểm chứng matches/evals giống hệt trên dữ liệu tổng hợp. Hàng đợi tái lập: chuẩn 271 cặp/7 cùng nhãn (0,026), mở rộng 1.429 cặp/38 cùng nhãn (0,027).
+
+Planted, trung vị khoảng cách cosine (CLIP/DINO): center75 0,087/0,127; corner66 0,131/0,243; band70 0,109/0,198; center75+bright+noise 0,115/0,222; bright+noise 0,052/0,102; white_balance 0,076/0,066; saturation0.5 0,035/0,026; grayscale 0,138/0,100. Ngưỡng planted recall 0,75/0,95: CLIP 0,131/0,215 (CIFAR-10 v0.31: 0,127/0,196), DINO 0,210/0,365 (CIFAR: 0,252/0,436).
+
+| hàng đợi | tín hiệu | AUC cùng nhãn | AUC planted | AP | P@40 | R50@ | R90@ |
+|---|---|---|---|---|---|---|---|
+| chuẩn 271/7 | opponent | 0,726 | — | 0,073 | 0,075 | 44 | 257 |
+| chuẩn | nMAD16 | 0,752 | — | 0,098 | 0,050 | 53 | 216 |
+| chuẩn | CLIP | 0,912 | 0,980 | 0,424 | 0,150 | 24 | 100 |
+| chuẩn | DINO | **0,977** | **1,000** | **0,799** | 0,150 | 4 | **44** |
+| mở rộng 1.429/38 | opponent | 0,620 | — | 0,059 | 0,075 | 482 | 1.179 |
+| mở rộng | nMAD16 | 0,623 | — | 0,042 | 0,025 | 498 | 1.151 |
+| mở rộng | CLIP | 0,919 | 0,981 | 0,406 | 0,375 | 53 | 446 |
+| mở rộng | DINO | **0,979** | **1,000** | **0,756** | **0,700** | 23 | **75** |
+
+Ngưỡng CIFAR R75 áp lên hàng đợi mở rộng: CLIP ≤0,127 giữ 10 cặp/7 cùng nhãn (0,700, implied 0,698 [0,394; 0,892]); DINO ≤0,252 giữ 4 cặp/4 cùng nhãn (implied 1,000 [0,508; 1,000]). Hàng đợi chuẩn: CLIP ≤0,127 giữ 2/2; DINO ≤0,252 giữ 0 cặp. Opponent ≤0,075: chuẩn 0 cặp, mở rộng 5 cặp/1 cùng nhãn (khớp v0.29).
+
+Xuyên split (sàn cùng nhãn đo thật 0,0050): NN cùng nhãn pHash 0,007 (trung vị NN 16 bit), CLIP 0,420 (0,111), DINO 0,701 (0,405; NN cùng nhãn 0,381 so khác nhãn 0,486). Quét ngưỡng toàn ma trận: DINO ≤0,10: 4 cặp/1,000; ≤0,15: 22/1,000; ≤0,20: 73/0,959; ≤0,25: 244/0,963; ≤0,30: 614/0,940; ≤0,50: 8.972/0,780. CLIP ≤0,05: 7/0,857; ≤0,08: 432/0,447; ≤0,10: 2.557/0,256; ≤0,15: 58.104/0,099. pHash tập con: r≤8: 2 cặp/0 cùng nhãn; r≤12: 31/0. Bất đồng: DINO ≤0,365 (planted R95) & pHash >12: 1.751 cặp/0,899; pHash ≤8 & DINO >0,365: 2/0,000; cả hai gần: 0 cặp.
+
+Đọc kết quả: verifier neural chuyển qua dataset/cỡ ảnh/lớp tốt hơn hẳn tín hiệu cổ điển — DINO tách hàng đợi gần-trống của Tiny ở AUC ~0,98 trong khi opponent gần như không còn tín hiệu xếp hạng (AP 0,06–0,07 trên nền 0,026). Nhưng sinh ứng viên quyết định trần: hàng đợi chuẩn chứa 0 cặp DINO-gần, chỉ thang mở rộng mới đưa ứng viên thật vào tầm verifier. Neural-gần vẫn là cùng khái niệm (implied ~0,96 ở DINO ≤0,25 là artefact), pHash NN ở 200 lớp rơi xuống sàn ngẫu nhiên. Giới hạn: một tập con, đếm cùng nhãn 7/38, proxy đếm thiếu trùng khác nhãn.
