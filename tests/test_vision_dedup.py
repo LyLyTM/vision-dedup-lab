@@ -23,8 +23,10 @@ from vision_dedup.evidence import (compose_rect, explain_images,  # noqa: E402
 from vision_dedup.scan import scan                           # noqa: E402
 from vision_dedup.review import (build_review_queue,         # noqa: E402
                                  export_review_queue)
-from vision_dedup.cleanup import (build_cleanup_plan,        # noqa: E402
-                                   export_cleanup_plan)
+from vision_dedup.cleanup import (actions_by_split,          # noqa: E402
+                                   build_cleanup_plan,
+                                   export_cleanup_plan,
+                                   sweep_cleanup_plans)
 from vision_dedup.verdicts import (calibrate_thresholds,      # noqa: E402
                                    load_review_verdicts,
                                    normalize_decision)
@@ -1776,6 +1778,70 @@ class CleanupPlanTest(unittest.TestCase):
             with open(os.path.join(out, "remove.txt"),
                       encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), "test/a.pgm\n")
+
+    def test_summary_largest_component(self):
+        plan = build_cleanup_plan([
+            self._item("train/a.pgm", "train/b.pgm", "duplicate"),
+            self._item("train/b.pgm", "test/c.pgm", "duplicate"),
+            self._item("train/x.pgm", "test/y.pgm", "duplicate")])
+        self.assertEqual(plan["summary"]["largest_component"], 3)
+        self.assertEqual(plan["summary"]["files_in_components"], 5)
+        # Representative is train/b (degree 2), so train/a and
+        # test/c are removed, plus test/y from the second pair.
+        self.assertEqual(actions_by_split(plan, "remove"),
+                         {"train": 1, "test": 2})
+        empty = build_cleanup_plan([])
+        self.assertEqual(empty["summary"]["largest_component"], 0)
+
+    def test_sweep_radius_filters_by_distance(self):
+        items = [dict(self._item("train/a.pgm", "test/a.pgm",
+                                 "duplicate"), distance=2),
+                 dict(self._item("train/b.pgm", "test/b.pgm",
+                                 "duplicate"), distance=8),
+                 # No distance: a human verdict, always included.
+                 self._item("train/c.pgm", "test/c.pgm", "duplicate")]
+        rows = sweep_cleanup_plans(items, [0, 2, 8])
+        self.assertEqual([r["pairs_used"] for r in rows], [1, 2, 3])
+        self.assertEqual([r["remove"] for r in rows], [1, 2, 3])
+        self.assertEqual(rows[2]["remove_by_split"], {"test": 3})
+        self.assertEqual(rows[0]["radius"], 0)
+
+    def test_sweep_shows_percolation_and_conflict_cliff(self):
+        # Two clusters joined by one weak edge: below its distance
+        # two representatives survive, at/above it the merged
+        # component keeps one -- and a not_duplicate verdict inside
+        # the merged component then demotes everything to review.
+        items = [dict(self._item("train/a.pgm", "test/a.pgm",
+                                 "duplicate"), distance=2),
+                 dict(self._item("train/b.pgm", "test/b.pgm",
+                                 "duplicate"), distance=2),
+                 dict(self._item("test/a.pgm", "train/b.pgm",
+                                 "duplicate"), distance=10),
+                 dict(self._item("train/a.pgm", "test/b.pgm",
+                                 "not_duplicate"), distance=10)]
+        rows = sweep_cleanup_plans(items, [2, 10])
+        self.assertEqual(rows[0]["components"], 2)
+        self.assertEqual(rows[0]["largest_component"], 2)
+        self.assertEqual(rows[0]["remove"], 2)
+        self.assertEqual(rows[1]["components"], 1)
+        self.assertEqual(rows[1]["largest_component"], 4)
+        self.assertEqual(rows[1]["remove"], 0)
+        self.assertEqual(rows[1]["review_files"], 4)
+        self.assertEqual(rows[1]["review_by_split"],
+                         {"train": 2, "test": 2})
+
+    def test_sweep_many_components_stays_fast(self):
+        # Regression guard for the O(components x edges) grouping:
+        # 5,000 disjoint pairs must build without quadratic blowup
+        # (this returns in well under a second when edges are
+        # grouped by root once).
+        items = [dict(self._item(f"train/{i}.pgm", f"test/{i}.pgm",
+                                 "duplicate"), distance=4)
+                 for i in range(5000)]
+        rows = sweep_cleanup_plans(items, [4])
+        self.assertEqual(rows[0]["components"], 5000)
+        self.assertEqual(rows[0]["remove"], 5000)
+        self.assertEqual(rows[0]["largest_component"], 2)
 
 
 if __name__ == "__main__":

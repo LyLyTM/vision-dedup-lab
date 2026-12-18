@@ -116,11 +116,19 @@ def build_cleanup_plan(items: List[dict], include_kept: bool = False,
         return (0 if split_of.get(path) == keep_split else 1,
                 -degree.get(path, 0), path)
 
+    # Group edges by component root once: scanning every edge for
+    # every component is O(components x edges), which is the first
+    # thing that breaks when a plan is built from a full-dataset
+    # scan (tens of thousands of candidate pairs).
+    edges_by_root: Dict[str, List[dict]] = {}
+    for edge in dup_edges:
+        edges_by_root.setdefault(find(edge["a"]), []).append(edge)
+
     actions, component_rows = [], []
     for idx, root in enumerate(
             sorted(components, key=lambda r: min(components[r])), 1):
         members = sorted(components[root])
-        edges = [e for e in dup_edges if find(e["a"]) == root]
+        edges = edges_by_root.get(root, [])
         comp_conflicts = conflicts.get(root, [])
         representative = min(members, key=rep_key)
         component_rows.append({
@@ -173,6 +181,10 @@ def build_cleanup_plan(items: List[dict], include_kept: bool = False,
         "review_pairs": len(review_pairs),
         "cross_split_components": sum(1 for c in component_rows
                                       if c["cross_split"]),
+        "largest_component": max(
+            (len(c["members"]) for c in component_rows), default=0),
+        "files_in_components": sum(len(c["members"])
+                                   for c in component_rows),
     }
     return {"policy": {"include_kept": include_kept,
                        "keep_split": keep_split},
@@ -236,3 +248,52 @@ def export_cleanup_plan(plan: dict, out_dir: str,
     with open(paths["cleanup.md"], "w", encoding="utf-8") as fh:
         fh.write(cleanup_to_markdown(plan))
     return paths
+
+
+def actions_by_split(plan: dict, action: str) -> Dict[str, int]:
+    """Count plan actions of one kind per split (``?`` = unknown)."""
+    counts: Dict[str, int] = {}
+    for row in plan["actions"]:
+        if row["action"] == action:
+            key = row.get("split") or "?"
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def sweep_cleanup_plans(items: List[dict], radii,
+                        keep_split: str = "train",
+                        include_kept: bool = False) -> List[dict]:
+    """Build one cleanup plan per distance radius (v0.18).
+
+    ``items`` are verdict dicts as in :func:`build_cleanup_plan`
+    plus a numeric ``distance`` (hash Hamming distance, embedding
+    distance, ...).  At radius ``r`` only items with
+    ``distance <= r`` take part; items without a distance (a human
+    verdict with no score attached) take part at every radius.
+
+    Why sweep instead of picking one radius: duplicate edges are
+    closed transitively, so removal counts do not grow smoothly
+    with the radius -- past a percolation point, clusters merge
+    into a giant component and one representative "keeps" while
+    hundreds of unrelated files are proposed for removal, or a
+    single ``not_duplicate`` conflict demotes the whole giant
+    component to review.  The sweep makes that cliff visible
+    before a radius is trusted with ``remove.txt``.
+
+    Returns one row per radius: the plan summary plus
+    ``remove_by_split`` / ``review_by_split`` counts and
+    ``pairs_used``.
+    """
+    rows = []
+    for radius in radii:
+        selected = [item for item in items
+                    if item.get("distance") is None
+                    or item["distance"] <= radius]
+        plan = build_cleanup_plan(selected, include_kept=include_kept,
+                                  keep_split=keep_split)
+        row = {"radius": radius, "pairs_used": len(selected)}
+        row.update(plan["summary"])
+        row["remove_by_split"] = actions_by_split(plan, "remove")
+        row["review_by_split"] = actions_by_split(plan, "review")
+        rows.append(row)
+    return rows
