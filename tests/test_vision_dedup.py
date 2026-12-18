@@ -38,6 +38,9 @@ from vision_dedup.cleanup import (actions_by_split,          # noqa: E402
 from vision_dedup.verdicts import (calibrate_thresholds,      # noqa: E402
                                    load_review_verdicts,
                                    normalize_decision)
+from vision_dedup.sampling import (stratified_review_sample,  # noqa: E402
+                                   weighted_estimates,
+                                   weighted_to_markdown)
 from vision_dedup.datasets import (CIFAR10_CLASSES,          # noqa: E402
                                    cifar10_class_counts,
                                    cifar10_record_to_gray,
@@ -2847,6 +2850,134 @@ class TestExtendedScanLadder(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     cli_main(["scan", root, "--method", "phash",
                               "--segment-ladder", "extended"])
+
+
+class TestReviewSampling(unittest.TestCase):
+    """v0.30: stratified review sampling + IPW estimates."""
+
+    def queue(self, n=1000):
+        # Head of the queue is duplicate-rich, tail is not: the
+        # shape that makes top-k calibration lie.
+        return [{"a": f"a{i}", "b": f"b{i}", "distance": i / n,
+                 "label": i < 100} for i in range(n)]
+
+    def test_weights_reconstruct_queue_size_exactly(self):
+        sample = stratified_review_sample(
+            self.queue(), budget=80, score_key="distance", seed=3)
+        self.assertEqual(len(sample), 80)
+        # Per stratum k drawn x weight size/k = stratum size, so the
+        # Horvitz-Thompson queue size is exact, not approximate.
+        self.assertAlmostEqual(
+            sum(it["sampling_weight"] for it in sample), 1000.0)
+        for it in sample:
+            self.assertAlmostEqual(
+                it["inclusion_probability"] * it["sampling_weight"], 1.0)
+            self.assertGreater(it["inclusion_probability"], 0.0)
+
+    def test_deterministic_and_allocation_oversamples_head(self):
+        q = self.queue()
+        a = stratified_review_sample(q, budget=100,
+                                     score_key="distance",
+                                     allocation="equal", seed=5)
+        b = stratified_review_sample(q, budget=100,
+                                     score_key="distance",
+                                     allocation="equal", seed=5)
+        self.assertEqual([it["a"] for it in a], [it["a"] for it in b])
+        prop = stratified_review_sample(q, budget=100,
+                                        score_key="distance",
+                                        allocation="proportional",
+                                        seed=5)
+        head = lambda s: sum(1 for it in s if it["stratum"] == 0)
+        self.assertGreater(head(a), head(prop))
+        # Oversampling the head costs effective sample size.
+        ess = lambda s: weighted_estimates(
+            s, score_key="distance")["effective_sample_size"]
+        self.assertLess(ess(a), ess(prop))
+        self.assertAlmostEqual(ess(prop), 100.0, delta=2.0)
+
+    def test_ipw_recovers_prevalence_topk_cannot(self):
+        q = self.queue()  # true prevalence 0.10
+        sample = stratified_review_sample(
+            q, budget=100, score_key="distance",
+            allocation="equal", seed=1)
+        est = weighted_estimates(sample, score_key="distance",
+                                 threshold=0.05)
+        self.assertAlmostEqual(est["estimated_queue_size"], 1000.0)
+        self.assertLess(abs(est["prevalence"] - 0.10), 0.05)
+        # The naive labelled-subset rate is far above the truth
+        # because equal allocation oversamples the duplicate head.
+        self.assertGreater(est["naive_prevalence"],
+                           est["prevalence"] + 0.10)
+        self.assertIn("IPW", weighted_to_markdown(est))
+
+    def test_full_queue_weights_one_matches_naive(self):
+        q = [{**it, "sampling_weight": 1.0} for it in self.queue(200)]
+        est = weighted_estimates(q, score_key="distance",
+                                 threshold=0.5)
+        self.assertAlmostEqual(est["prevalence"],
+                               est["naive_prevalence"])
+        self.assertAlmostEqual(est["auc"], est["naive_auc"])
+        self.assertAlmostEqual(est["effective_sample_size"], 200.0)
+        self.assertAlmostEqual(est["at_threshold"]["recall"], 1.0)
+
+    def test_invalid_designs_refused(self):
+        q = self.queue(100)
+        with self.assertRaises(ValueError):  # budget < strata
+            stratified_review_sample(q, budget=5, score_key="distance")
+        with self.assertRaises(ValueError):  # missing score
+            stratified_review_sample([{"a": "x"}], budget=1,
+                                     score_key="distance", strata=1)
+        with self.assertRaises(ValueError):  # bad allocation
+            stratified_review_sample(q, budget=20,
+                                     score_key="distance",
+                                     allocation="whatever")
+        with self.assertRaises(ValueError):  # no weights to weight by
+            weighted_estimates(
+                [{"distance": 1, "decision": "duplicate"}],
+                score_key="distance")
+
+    def test_cli_sample_then_calibrate_roundtrip(self):
+        with tempfile.TemporaryDirectory() as root:
+            queue_path = os.path.join(root, "review.csv")
+            with open(queue_path, "w", newline="",
+                      encoding="utf-8") as fh:
+                writer = csv.writer(fh)
+                writer.writerow(["rank", "a", "b", "status",
+                                 "distance", "decision", "notes"])
+                for i in range(200):
+                    writer.writerow([i + 1, f"a{i}", f"b{i}", "kept",
+                                     i, "", ""])
+            sample_path = os.path.join(root, "sampled.csv")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli_main(["review-sample", queue_path,
+                               "--budget", "40", "--score", "distance",
+                               "--seed", "2", "--out", sample_path])
+            self.assertEqual(rc, 0)
+            items = load_review_verdicts(sample_path)
+            self.assertEqual(len(items), 40)
+            self.assertTrue(all(it["sampling_weight"] > 0
+                                for it in items))
+            # Reviewer fills decisions: duplicate iff distance < 20.
+            with open(sample_path, newline="",
+                      encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+                fields = list(rows[0])
+            for row in rows:
+                row["decision"] = ("duplicate"
+                                   if float(row["distance"]) < 20
+                                   else "not_duplicate")
+            with open(sample_path, "w", newline="",
+                      encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(rows)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli_main(["review-calibrate", sample_path,
+                               "--current-threshold", "20"])
+            self.assertEqual(rc, 0)
+            self.assertIn("IPW", out.getvalue())
 
 
 if __name__ == "__main__":

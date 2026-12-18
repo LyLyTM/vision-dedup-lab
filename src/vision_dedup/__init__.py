@@ -15,6 +15,8 @@ from .cleanup import (actions_by_split, build_cleanup_plan,
                     sweep_cleanup_plans_by_threshold)
 from .verdicts import (calibrate_thresholds, calibration_to_markdown,
                        load_review_verdicts, normalize_decision)
+from .sampling import (ALLOCATIONS, stratified_review_sample,
+                       weighted_estimates, weighted_to_markdown)
 from .ranking import (average_precision, budget_for_recall,
                       calibration_bins, evaluate_rankings,
                       fit_fusion_weights, fuse_scores,
@@ -50,7 +52,7 @@ from .verify import (VerificationFeatures, WindowSupport,
                      region_embedding, region_embedding_distance,
                      region_gradient_mad, window_support)
 
-__version__ = "0.29.0"
+__version__ = "0.30.0"
 __all__ = [
     "BKTree", "MultiIndex", "UnionFind", "HASHERS", "SEGMENT_WINDOWS",
     "EXTENDED_SEGMENT_WINDOWS", "SEGMENT_LADDERS", "segment_ladder",
@@ -63,6 +65,8 @@ __all__ = [
     "sweep_cleanup_plans_by_threshold",
     "calibrate_thresholds", "calibration_to_markdown",
     "load_review_verdicts", "normalize_decision",
+    "ALLOCATIONS", "stratified_review_sample", "weighted_estimates",
+    "weighted_to_markdown",
     "average_precision", "budget_for_recall", "calibration_bins",
     "evaluate_rankings", "fit_fusion_weights", "fuse_scores",
     "fusion_to_markdown", "precision_recall_at_k",

@@ -1,7 +1,8 @@
-"""Command-line interface: `vision-dedup scan|hash|explain|review-calibrate|review-rank|cleanup-plan`."""
+"""Command-line interface: `vision-dedup scan|hash|explain|review-sample|review-calibrate|review-rank|cleanup-plan`."""
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sys
 
@@ -17,6 +18,8 @@ from .ranking import (evaluate_rankings, fit_fusion_weights,
                       fusion_to_markdown, ranking_to_markdown)
 from .verdicts import (SIGNALS, calibrate_thresholds,
                        calibration_to_markdown, load_review_verdicts)
+from .sampling import (ALLOCATIONS, stratified_review_sample,
+                       weighted_estimates, weighted_to_markdown)
 from .scan import scan
 
 
@@ -140,6 +143,33 @@ def main(argv: list[str] | None = None) -> int:
                              "kiểm chứng gấp ~3 (v0.27) nên dùng kèm "
                              "--verify-opponent-embedding")
 
+
+    p_sample = sub.add_parser(
+        "review-sample",
+        help="chọn mẫu duyệt tay phân tầng theo điểm từ hàng đợi "
+             "chưa nhãn, ghi trọng số thiết kế để hiệu chuẩn IPW "
+             "không lệch chọn mẫu như duyệt top-k")
+    p_sample.add_argument("review_file",
+                          help="review.csv hoặc review.json chưa nhãn")
+    p_sample.add_argument("--budget", type=int, required=True,
+                          help="số cặp người duyệt sẽ gắn nhãn")
+    p_sample.add_argument("--score", default="distance",
+                          help="cột điểm để phân tầng (mặc định "
+                               "distance; vd opponent_embedding_distance)")
+    p_sample.add_argument("--strata", type=int, default=10,
+                          help="số tầng điểm (mặc định 10, tầng đầu "
+                               "mịn hơn tầng đuôi)")
+    p_sample.add_argument("--allocation", choices=list(ALLOCATIONS),
+                          default="sqrt",
+                          help="phân bổ nhãn giữa các tầng (mặc định "
+                               "sqrt: cân bằng tìm trùng và cỡ mẫu "
+                               "hiệu dụng)")
+    p_sample.add_argument("--seed", type=int, default=0,
+                          help="seed lấy mẫu, ghi lại để tái lập")
+    p_sample.add_argument("--out", required=True,
+                          help="file CSV mẫu đã chọn để người duyệt "
+                               "điền decision")
+
     p_cal = sub.add_parser(
         "review-calibrate",
         help="đọc verdict đã điền trong review.csv/review.json, "
@@ -207,6 +237,32 @@ def main(argv: list[str] | None = None) -> int:
     p_clean.add_argument("--format", choices=["md", "json"], default="md")
 
     args = parser.parse_args(argv)
+
+
+    if args.command == "review-sample":
+        try:
+            items = load_review_verdicts(args.review_file)
+            sample = stratified_review_sample(
+                items, budget=args.budget, score_key=args.score,
+                strata=args.strata, allocation=args.allocation,
+                seed=args.seed)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        fields = ["rank", "a", "b", "status", "cross_split",
+                  "split_a", "split_b", "leakage", *SIGNALS,
+                  "stratum", "stratum_size", "inclusion_probability",
+                  "sampling_weight", "decision", "notes"]
+        with open(args.out, "w", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fields,
+                                    extrasaction="ignore")
+            writer.writeheader()
+            for item in sample:
+                writer.writerow({**item, "decision": item["decision"]})
+        print(f"Đã chọn {len(sample)}/{len(items)} cặp phân tầng theo "
+              f"`{args.score}` (allocation {args.allocation}, seed "
+              f"{args.seed}) -> {args.out}; điền decision rồi chạy "
+              "review-calibrate để nhận ước lượng IPW toàn hàng đợi.")
+        return 0
 
     if args.command == "cleanup-plan":
         try:
@@ -343,9 +399,28 @@ def main(argv: list[str] | None = None) -> int:
                    "opponent_embedding_distance":
                        args.current_opponent_embedding}
         result = calibrate_thresholds(items, current=current)
-        text = (json.dumps(result, ensure_ascii=False, indent=2)
-                if args.format == "json"
-                else calibration_to_markdown(result))
+        weighted = {}
+        if any(item.get("sampling_weight") is not None
+               for item in items):
+            for signal in SIGNALS:
+                if any(item.get(signal) is not None
+                       and item["decision"] in ("duplicate",
+                                                "not_duplicate")
+                       for item in items):
+                    try:
+                        weighted[signal] = weighted_estimates(
+                            items, score_key=signal,
+                            threshold=current.get(signal))
+                    except ValueError:
+                        pass
+        if weighted:
+            result["weighted"] = weighted
+        if args.format == "json":
+            text = json.dumps(result, ensure_ascii=False, indent=2)
+        else:
+            text = calibration_to_markdown(result)
+            for signal, est in weighted.items():
+                text += "\n" + weighted_to_markdown(est)
         if args.output:
             with open(args.output, "w", encoding="utf-8") as fh:
                 fh.write(text + ("" if text.endswith("\n") else "\n"))

@@ -94,6 +94,9 @@ def _normalise_row(row: dict, where: str) -> dict:
         "leakage": _bool(row.get("leakage")),
         "notes": row.get("notes") or "",
     }
+    for field in ("stratum", "stratum_size", "inclusion_probability",
+                  "sampling_weight"):
+        item[field] = _number(row.get(field))
     for signal in SIGNALS:
         value = row.get(signal)
         if value is None:
