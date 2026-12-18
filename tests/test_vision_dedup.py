@@ -51,8 +51,17 @@ from vision_dedup.verify import (color_embedding, embedding_distance,  # noqa: E
                                  region_color_embedding_distance,
                                  region_color_mad, region_embedding,
                                  region_embedding_distance,
+                                 opponent_embedding,
                                  region_opponent_embedding_distance,
                                  region_gradient_mad, window_support)
+from vision_dedup.thresholds import (auc_lower_is_positive,      # noqa: E402
+                                     bootstrap_threshold_ci,
+                                     calibrate_from_distances, fpr_at,
+                                     quantile, recall_at,
+                                     threshold_at_fpr,
+                                     threshold_at_recall,
+                                     threshold_calibration_to_markdown,
+                                     transfer_report)
 from vision_dedup.ranking import (average_precision,  # noqa: E402
                                   budget_for_recall, calibration_bins,
                                   evaluate_rankings, fit_fusion_weights,
@@ -2357,6 +2366,117 @@ class TestRanking(unittest.TestCase):
                 "review-rank", path, "--ks", "1,2",
                 "--format", "json"]), 0)
             self.assertEqual(cli_main(["review-rank", path]), 0)
+
+
+class TestThresholdCalibration(unittest.TestCase):
+    """v0.25: threshold calibration + transfer (thresholds.py)."""
+
+    def test_auc_ties_and_direction(self):
+        self.assertEqual(auc_lower_is_positive([0.1, 0.2], [0.3, 0.4]),
+                         1.0)
+        self.assertEqual(auc_lower_is_positive([0.3, 0.4], [0.1, 0.2]),
+                         0.0)
+        # One tie, one win: (0.5 + 1) / 2.
+        self.assertAlmostEqual(
+            auc_lower_is_positive([0.2], [0.2, 0.3]), 0.75)
+        with self.assertRaises(ValueError):
+            auc_lower_is_positive([], [0.1])
+        with self.assertRaises(ValueError):
+            auc_lower_is_positive([float("nan")], [0.1])
+
+    def test_threshold_at_recall_is_order_statistic(self):
+        pos = [0.01 * i for i in range(1, 101)]  # 0.01..1.00
+        thr = threshold_at_recall(pos, 0.95)
+        self.assertAlmostEqual(thr, 0.95)
+        self.assertAlmostEqual(recall_at(pos, thr), 0.95)
+        # Granularity: n=3, recall 0.5 needs 2 of 3.
+        thr = threshold_at_recall([0.3, 0.1, 0.2], 0.5)
+        self.assertEqual(thr, 0.2)
+        self.assertAlmostEqual(recall_at([0.3, 0.1, 0.2], thr), 2 / 3)
+        with self.assertRaises(ValueError):
+            threshold_at_recall(pos, 0.0)
+        with self.assertRaises(ValueError):
+            threshold_at_recall(pos, 1.5)
+
+    def test_threshold_at_fpr_respects_budget_and_ties(self):
+        neg = [0.01 * i for i in range(1, 101)]
+        thr = threshold_at_fpr(neg, 0.05)
+        self.assertAlmostEqual(thr, 0.05)
+        self.assertAlmostEqual(fpr_at(neg, thr), 0.05)
+        # Budget smaller than one false positive: -inf, not a lie.
+        self.assertEqual(threshold_at_fpr(neg, 0.001), float("-inf"))
+        self.assertEqual(threshold_at_fpr(neg, 0.0), float("-inf"))
+        # Ties at the boundary would overspend, so step below them.
+        tied = [0.1] * 10 + [0.9] * 90
+        self.assertEqual(threshold_at_fpr(tied, 0.05), float("-inf"))
+        self.assertAlmostEqual(threshold_at_fpr(tied, 0.10), 0.1)
+        with self.assertRaises(ValueError):
+            threshold_at_fpr(neg, 1.0)
+
+    def test_calibrate_from_distances(self):
+        rng = random.Random(11)
+        pos = [abs(rng.gauss(0.05, 0.02)) for _ in range(500)]
+        neg = [abs(rng.gauss(0.55, 0.15)) for _ in range(2000)]
+        cal = calibrate_from_distances(pos, neg)
+        self.assertGreater(cal.auc, 0.99)
+        thr, rec, fpr = cal.by_recall[0.95]
+        self.assertGreaterEqual(rec, 0.95)
+        self.assertLess(fpr, 0.01)
+        self.assertLess(cal.youden_fpr, 0.02)
+        self.assertGreater(cal.youden_recall, 0.90)
+        self.assertLess(cal.positive_quantiles[0.5],
+                        cal.negative_quantiles[0.1])
+        md = threshold_calibration_to_markdown(cal, title="demo")
+        self.assertIn("AUC", md)
+        self.assertIn("recall 0.95", md)
+
+    def test_bootstrap_ci_contains_estimate_and_shrinks(self):
+        rng = random.Random(3)
+        small = [abs(rng.gauss(0.05, 0.02)) for _ in range(60)]
+        lo, hi = bootstrap_threshold_ci(small, 0.95, reps=400, seed=1)
+        self.assertLessEqual(lo, threshold_at_recall(small, 0.95))
+        self.assertLessEqual(threshold_at_recall(small, 0.95), hi)
+        big = [abs(rng.gauss(0.05, 0.02)) for _ in range(4000)]
+        lo_big, hi_big = bootstrap_threshold_ci(
+            big, 0.95, reps=400, seed=1)
+        self.assertLess(hi_big - lo_big, hi - lo)
+        with self.assertRaises(ValueError):
+            bootstrap_threshold_ci(small, 0.95, reps=5)
+
+    def test_transfer_report_deltas(self):
+        src_pos, src_neg = [0.01, 0.02, 0.03], [0.5, 0.6]
+        tgt_pos, tgt_neg = [0.01, 0.20, 0.30], [0.02, 0.6]
+        rep = transfer_report(0.05, src_pos, src_neg,
+                              tgt_pos, tgt_neg)
+        self.assertEqual(rep.source_recall, 1.0)
+        self.assertAlmostEqual(rep.target_recall, 1 / 3)
+        self.assertAlmostEqual(rep.recall_delta, -2 / 3)
+        self.assertEqual(rep.source_fpr, 0.0)
+        self.assertEqual(rep.target_fpr, 0.5)
+        self.assertAlmostEqual(rep.fpr_delta, 0.5)
+
+    def test_quantile_nearest_rank(self):
+        self.assertEqual(quantile([3, 1, 2], 0.5), 2)
+        self.assertEqual(quantile([3, 1, 2], 1.0), 3)
+        with self.assertRaises(ValueError):
+            quantile([1], 0.0)
+
+    def test_opponent_embedding_public_matches_distance(self):
+        rng = random.Random(5)
+        def plane():
+            return [[rng.uniform(0, 255) for _ in range(24)]
+                    for _ in range(24)]
+        rgb_a = (plane(), plane(), plane())
+        rgb_b = (plane(), plane(), plane())
+        direct = region_opponent_embedding_distance(
+            rgb_a, 0, rgb_b, 0, coeffs=4, size=16)
+        via_emb = embedding_distance(
+            opponent_embedding(rgb_a, 0, coeffs=4, size=16),
+            opponent_embedding(rgb_b, 0, coeffs=4, size=16))
+        self.assertAlmostEqual(direct, via_emb, places=12)
+        self.assertEqual(
+            len(opponent_embedding(rgb_a, 0, coeffs=4, size=16)),
+            3 * (4 * 4 - 1))
 
 
 if __name__ == "__main__":

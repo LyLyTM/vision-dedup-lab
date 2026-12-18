@@ -514,3 +514,28 @@ Nhận xét: ba embedding trả lời ba câu hỏi khác nhau. Luma mù màu ho
 - **Hàng đợi bẩn**: segment ≤8 271 cặp cùng nhãn 0,026 (7 cặp; CIFAR-10 701/0,455, CIFAR-100 741/0,189); ≤6: 22 cặp/0,045, cầu thang d=2: 0,000 (1), d=4: 0,000 (1), d=6: 0,050 (20), d=8: 0,024 (249). Opponent c4/s16 AUC 0,727 (7 dương tính), segment AUC 0,531; opponent ≤0,075 giữ 0 cặp, ≤0,10 giữ 2 cặp khác nhãn — cut-off CIFAR không chuyển qua.
 - **Trồng trên 300 val thật**: quang học pHash ≤8 recall brightness/contrast/blur 1,000, noise/bright+noise 0,997, crop_shift 0,073 (trung vị 14); crop segment ≤8: center78/66/59, wide, tall75/left70 1,000, corner78/BR74 0,977, wide_top70/tall_right70 0,997, wide_bottom70 0,990, wide_center59 0,960, crop_shift 0,983, offcenter **0,270** (trung vị 10, tổng hợp 0,883).
 - Giới hạn: proxy cùng nhãn đếm thiếu trùng (trùng tuyệt đối khác nhãn), dương tính 3–7 cặp nên tỉ lệ nhiễu, chưa có verdict tay.
+
+## 20. Ngưỡng kiểm chứng chuyển qua cỡ ảnh (v0.25)
+
+`benchmarks/bench_threshold_transfer.py` (~691 giây, cần Pillow): 400 CIFAR-10 test + 400 Tiny val, bốn biến thể cifar32/cifar64up/tiny64/tiny32down, biến đổi trồng áp ở độ phân giải biến thể; khung đầy đủ 6 biến đổi quang học (2.400 dương tính/biến thể, 4.000 âm tính ngẫu nhiên), crop 4 biến đổi tại cặp cửa sổ segment thắng (1.600 dương tính, 2.000 âm tính). Module `vision_dedup.thresholds` mới: AUC hoà, ngưỡng recall/FPR thống kê thứ tự, CI bootstrap 400 rep, transfer report.
+
+| opponent c4/s16 | cifar32 | cifar64up | tiny64 | tiny32down |
+|---|---|---|---|---|
+| AUC full/crop | 0,998/0,999 | 0,998/1,000 | 0,999/0,999 | 0,999/1,000 |
+| thr@R90 full | 0,0573 | 0,0577 | 0,0503 | 0,0515 |
+| thr@R95 full (CI) | 0,1588 [0,1263–0,1956] | 0,1597 [0,1266–0,2030] | 0,1257 [0,1021–0,1521] | 0,1203 [0,1020–0,1524] |
+| thr@R90 crop | 0,0669 | 0,0581 | 0,0769 | 0,0708 |
+| thr@R95 crop (CI) | 0,1014 [0,0913–0,1137] | 0,0898 [0,0809–0,0966] | 0,1118 [0,1008–0,1242] | 0,1069 [0,0955–0,1215] |
+| legacy ≤0,026 recall full/crop | 0,845/0,682 | 0,843/0,765 | 0,851/0,706 | 0,851/0,689 |
+| legacy ≤0,075 recall full/crop | 0,917/0,917 | 0,917/0,934 | 0,925/0,894 | 0,925/0,906 |
+| pos q50 full/crop | 0,0015/0,0138 | 0,0016/0,0058 | 0,0020/0,0106 | 0,0014/0,0127 |
+| neg q10 full/crop | 0,6222/0,5826 | 0,6147/0,5939 | 0,6495/0,6100 | 0,6397/0,6135 |
+
+Đọc kết quả:
+
+- **Chuyển ngưỡng**: thr@R95 crop cifar32→tiny64 recall 0,939/FPR 0,0000, tiny64→cifar32 0,959/0,0000; full cifar32→tiny64 0,959/0,0003, ngược 0,940/0,0000. Mọi ô ma trận chuyển crop recall 0,923–0,970 FPR 0. Legacy ≤0,075 giữ 0,894 crop trồng tiny64 nên 0/271 hàng đợi bẩn v0.24 là va chạm, không phải lệch ngưỡng — sửa kết luận v0.24.
+- **Nội dung > số pixel**: tiny32down bám tiny64, cifar64up bám cifar32 (full); chỉ crop cifar64up thấp bất thường 0,0898 (artefact phóng to làm mịn/căn cửa sổ).
+- **Đuôi = cân bằng trắng**: tại thr@R95 full, recall từng biến đổi: sáng/tương phản/nhiễu/mờ/lượng tử hóa 0,97–1,000, cân bằng trắng 0,73–0,80 mọi biến thể. Ngưỡng gộp là ngưỡng của biến đổi khó nhất.
+- **Tín hiệu khác**: opponent c8/s32 thr@R95 full 0,1467/0,1454/0,1093/0,1200; luma c4/s16 full 0,0013/0,0013/0,0051/0,0019 (dịch theo độ phân giải gốc, AUC 1,000), crop 0,0882/0,0740/0,1404/0,0999 với FPR@R95 0,006/0,003/0,010/0,006 so opponent 0,0000; RGB c4/s16 full 0,0019/0,0020/0,0063/0,0029.
+- **Sinh ứng viên là nút thắt**: segment recall crop lệch tâm 0,255/0,347/0,282/0,280; center78 0,988–1,000, corner78 0,940–0,998, wide_top70 0,902–1,000. Cặp ngẫu nhiên segment ≤8: 0/2.000 ba biến thể, 1/2.000 tiny64 (opponent cặp đó 1,5019).
+- Giới hạn: dương tính trồng hữu hạn họ biến đổi; âm tính ngẫu nhiên không điều kiện segment ≤8.

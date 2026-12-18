@@ -338,6 +338,20 @@ def _opponent_embedding(rgb: Sequence[Matrix], window: int,
     return tuple(out)
 
 
+def opponent_embedding(rgb: Sequence[Matrix], window: int,
+                       coeffs: int = 8,
+                       size: int = 32) -> Tuple[float, ...]:
+    """Opponent-plane DCT embedding of one ladder window (v0.25).
+
+    Public counterpart of :func:`color_embedding` for the opponent
+    basis, so callers calibrating thresholds (see
+    :mod:`vision_dedup.thresholds`) can embed each image once and
+    score many pairs with :func:`embedding_distance` instead of
+    recomputing both embeddings per pair.
+    """
+    return _opponent_embedding(rgb, window, coeffs, size)
+
+
 def region_opponent_embedding_distance(
         query_rgb: Sequence[Matrix], query_window: int,
         reference_rgb: Sequence[Matrix], reference_window: int,
