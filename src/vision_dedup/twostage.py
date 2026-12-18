@@ -274,11 +274,15 @@ def segment_match_search(
 
 def region_mad(query_img: Matrix, query_window: int,
                reference_img: Matrix, reference_window: int,
-               size: int = 16, normalize: bool = False) -> float:
+               size: int = 16, normalize: bool = False,
+               windows: Sequence[Tuple[float, float, float, float]]
+               = SEGMENT_WINDOWS) -> float:
     """Pixel MAD between two ladder windows, resized to ``size`` square.
 
-    The windows are the fractional rectangles of
-    :data:`SEGMENT_WINDOWS`; both are cropped and bilinear-resized to
+    The windows are the fractional rectangles of ``windows``
+    (default :data:`SEGMENT_WINDOWS`; pass
+    ``EXTENDED_SEGMENT_WINDOWS`` when the winning window indices came
+    from the extended ladder, v0.27); both are cropped and bilinear-resized to
     ``size`` x ``size`` so windows of different scales compare
     pixel-for-pixel. 0 means the two regions are pixel-identical up to
     resampling; unrelated natural-image regions sit around 40-70.
@@ -297,14 +301,14 @@ def region_mad(query_img: Matrix, query_window: int,
         raise ValueError(f"size must be > 0, got {size}")
     for name, win in (("query_window", query_window),
                       ("reference_window", reference_window)):
-        if not 0 <= win < len(SEGMENT_WINDOWS):
+        if not 0 <= win < len(windows):
             raise ValueError(
-                f"{name} must be in [0, {len(SEGMENT_WINDOWS)}), got {win}")
+                f"{name} must be in [0, {len(windows)}), got {win}")
     qa = resize_bilinear(crop_fraction(query_img,
-                                       *SEGMENT_WINDOWS[query_window]),
+                                       *windows[query_window]),
                          size, size)
     rb = resize_bilinear(crop_fraction(reference_img,
-                                       *SEGMENT_WINDOWS[reference_window]),
+                                       *windows[reference_window]),
                          size, size)
     if normalize:
         mean_a = sum(sum(row) for row in qa) / (size * size)
@@ -328,6 +332,8 @@ def verify_segment_matches(
     mad_threshold: float = 20.0,
     size: int = 16,
     normalize: bool = False,
+    windows: Sequence[Tuple[float, float, float, float]]
+    = SEGMENT_WINDOWS,
 ) -> Tuple[VerifiedMatch, ...]:
     """Keep matches whose winning windows also agree in pixels.
 
@@ -353,7 +359,7 @@ def verify_segment_matches(
                          cached(reference_cache, reference_images,
                                 match.reference_id),
                          match.reference_window, size=size,
-                         normalize=normalize)
+                         normalize=normalize, windows=windows)
         if mad <= mad_threshold:
             kept.append(VerifiedMatch(match, mad))
     return tuple(kept)

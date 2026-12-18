@@ -43,15 +43,19 @@ from .hashes import (Matrix, SEGMENT_WINDOWS, _dct2d_low, crop_fraction,
 from .twostage import region_mad
 
 
-def _check_window(name: str, win: int) -> None:
-    if not 0 <= win < len(SEGMENT_WINDOWS):
+def _check_window(name: str, win: int,
+                  windows: Sequence[Tuple[float, float, float, float]]
+                  = SEGMENT_WINDOWS) -> None:
+    if not 0 <= win < len(windows):
         raise ValueError(
-            f"{name} must be in [0, {len(SEGMENT_WINDOWS)}), got {win}")
+            f"{name} must be in [0, {len(windows)}), got {win}")
 
 
-def _window_pixels(img: Matrix, window: int, size: int) -> Matrix:
+def _window_pixels(img: Matrix, window: int, size: int,
+                   windows: Sequence[Tuple[float, float, float, float]]
+                   = SEGMENT_WINDOWS) -> Matrix:
     return resize_bilinear(
-        crop_fraction(img, *SEGMENT_WINDOWS[window]), size, size)
+        crop_fraction(img, *windows[window]), size, size)
 
 
 # ------------------------------------------------------------ support
@@ -105,7 +109,8 @@ def window_support(query_segments: Sequence[int],
 # ------------------------------------------------- region comparisons
 def region_gradient_mad(query_img: Matrix, query_window: int,
                         reference_img: Matrix, reference_window: int,
-                        size: int = 16) -> float:
+                        size: int = 16,
+                        windows: Sequence[Tuple[float, float, float, float]] = SEGMENT_WINDOWS) -> float:
     """MAD of Sobel gradient magnitudes of the two windows.
 
     Gradient magnitude is invariant to a constant brightness shift by
@@ -115,11 +120,12 @@ def region_gradient_mad(query_img: Matrix, query_window: int,
     """
     if size < 3:
         raise ValueError(f"size must be >= 3 for Sobel, got {size}")
-    _check_window("query_window", query_window)
-    _check_window("reference_window", reference_window)
-    ga = _sobel_magnitude(_window_pixels(query_img, query_window, size))
+    _check_window("query_window", query_window, windows)
+    _check_window("reference_window", reference_window, windows)
+    ga = _sobel_magnitude(
+        _window_pixels(query_img, query_window, size, windows))
     gb = _sobel_magnitude(
-        _window_pixels(reference_img, reference_window, size))
+        _window_pixels(reference_img, reference_window, size, windows))
     total = 0.0
     count = 0
     for row_a, row_b in zip(ga, gb):
@@ -149,7 +155,8 @@ def _sobel_magnitude(img: Matrix) -> Matrix:
 def region_color_mad(query_channels: Sequence[Matrix], query_window: int,
                      reference_channels: Sequence[Matrix],
                      reference_window: int, size: int = 16,
-                     normalize: bool = True) -> float:
+                     normalize: bool = True,
+                     windows: Sequence[Tuple[float, float, float, float]] = SEGMENT_WINDOWS) -> float:
     """Mean per-channel region MAD (colour-aware verification).
 
     ``query_channels`` / ``reference_channels`` are equal-length
@@ -166,7 +173,7 @@ def region_color_mad(query_channels: Sequence[Matrix], query_window: int,
     for q_chan, r_chan in zip(query_channels, reference_channels):
         total += region_mad(q_chan, query_window, r_chan,
                             reference_window, size=size,
-                            normalize=normalize)
+                            normalize=normalize, windows=windows)
     return total / len(query_channels)
 
 
@@ -181,7 +188,8 @@ def _check_coeffs_size(coeffs: int, size: int) -> None:
 
 def region_embedding(img: Matrix, window: int,
                      coeffs: int = 8,
-                     size: int = 32) -> Tuple[float, ...]:
+                     size: int = 32,
+                     windows: Sequence[Tuple[float, float, float, float]] = SEGMENT_WINDOWS) -> Tuple[float, ...]:
     """Light DCT embedding of one ladder window.
 
     The window is resized to ``size`` x ``size`` (32, the pHash
@@ -198,8 +206,9 @@ def region_embedding(img: Matrix, window: int,
     between sizes -- recalibrate (benchmarks/bench_coeffs_cifar10.py).
     """
     _check_coeffs_size(coeffs, size)
-    _check_window("window", window)
-    return _embedding_of_small(_window_pixels(img, window, size), coeffs)
+    _check_window("window", window, windows)
+    return _embedding_of_small(
+        _window_pixels(img, window, size, windows), coeffs)
 
 
 def _embedding_of_small(small: Matrix,
@@ -237,11 +246,13 @@ def region_embedding_distance(query_img: Matrix, query_window: int,
                               reference_img: Matrix,
                               reference_window: int,
                               coeffs: int = 8,
-                              size: int = 32) -> float:
+                              size: int = 32,
+                              windows: Sequence[Tuple[float, float, float, float]] = SEGMENT_WINDOWS) -> float:
     """Cosine distance between the DCT embeddings of two windows."""
     return embedding_distance(
-        region_embedding(query_img, query_window, coeffs, size),
-        region_embedding(reference_img, reference_window, coeffs, size))
+        region_embedding(query_img, query_window, coeffs, size, windows),
+        region_embedding(reference_img, reference_window, coeffs, size,
+                         windows))
 
 
 # ------------------------------------------------- colour embedding
@@ -249,6 +260,7 @@ def color_embedding(channels: Sequence[Matrix], window: int,
                     coeffs: int = 8,
                     weights: Sequence[float] | None = None,
                     size: int = 32,
+                    windows: Sequence[Tuple[float, float, float, float]] = SEGMENT_WINDOWS,
                     ) -> Tuple[float, ...]:
     """Per-channel DCT embedding of one ladder window (v0.12).
 
@@ -277,7 +289,8 @@ def color_embedding(channels: Sequence[Matrix], window: int,
     for chan, weight in zip(channels, weights):
         scale = math.sqrt(weight)
         out.extend(scale * v
-                   for v in region_embedding(chan, window, coeffs, size))
+                   for v in region_embedding(chan, window, coeffs, size,
+                                             windows))
     return tuple(out)
 
 
@@ -286,15 +299,16 @@ def region_color_embedding_distance(
         reference_channels: Sequence[Matrix], reference_window: int,
         coeffs: int = 8,
         weights: Sequence[float] | None = None,
-        size: int = 32) -> float:
+        size: int = 32,
+        windows: Sequence[Tuple[float, float, float, float]] = SEGMENT_WINDOWS) -> float:
     """Cosine distance between per-channel DCT embeddings."""
     if len(query_channels) != len(reference_channels):
         raise ValueError("channel sequences must have equal length")
     return embedding_distance(
         color_embedding(query_channels, query_window, coeffs, weights,
-                        size),
+                        size, windows),
         color_embedding(reference_channels, reference_window, coeffs,
-                        weights, size))
+                        weights, size, windows))
 
 
 def opponent_channels(
@@ -320,18 +334,20 @@ def opponent_channels(
 
 def _opponent_embedding(rgb: Sequence[Matrix], window: int,
                         coeffs: int,
-                        size: int = 32) -> Tuple[float, ...]:
+                        size: int = 32,
+                        windows: Sequence[Tuple[float, float, float, float]] = SEGMENT_WINDOWS) -> Tuple[float, ...]:
     if len(rgb) != 3:
         raise ValueError("opponent embedding needs exactly 3 planes")
     _check_coeffs_size(coeffs, size)
-    _check_window("window", window)
+    _check_window("window", window, windows)
     # The opponent transform is a per-pixel linear combination and
     # bilinear resize is linear, so they commute: resize each RGB
     # plane's window to size x size first, then form opponent planes
     # there, instead of converting the full-resolution image and
     # resizing three full planes. Same embedding (up to float
     # rounding), a fraction of the work on large images.
-    small = [_window_pixels(chan, window, size) for chan in rgb]
+    small = [_window_pixels(chan, window, size, windows)
+             for chan in rgb]
     out: list[float] = []
     for plane in opponent_channels(small):
         out.extend(_embedding_of_small(plane, coeffs))
@@ -340,7 +356,8 @@ def _opponent_embedding(rgb: Sequence[Matrix], window: int,
 
 def opponent_embedding(rgb: Sequence[Matrix], window: int,
                        coeffs: int = 8,
-                       size: int = 32) -> Tuple[float, ...]:
+                       size: int = 32,
+                       windows: Sequence[Tuple[float, float, float, float]] = SEGMENT_WINDOWS) -> Tuple[float, ...]:
     """Opponent-plane DCT embedding of one ladder window (v0.25).
 
     Public counterpart of :func:`color_embedding` for the opponent
@@ -349,14 +366,15 @@ def opponent_embedding(rgb: Sequence[Matrix], window: int,
     score many pairs with :func:`embedding_distance` instead of
     recomputing both embeddings per pair.
     """
-    return _opponent_embedding(rgb, window, coeffs, size)
+    return _opponent_embedding(rgb, window, coeffs, size, windows)
 
 
 def region_opponent_embedding_distance(
         query_rgb: Sequence[Matrix], query_window: int,
         reference_rgb: Sequence[Matrix], reference_window: int,
         coeffs: int = 8,
-        size: int = 32) -> float:
+        size: int = 32,
+        windows: Sequence[Tuple[float, float, float, float]] = SEGMENT_WINDOWS) -> float:
     """Cosine distance between opponent-plane DCT embeddings (v0.13).
 
     Numerically equal to embedding ``opponent_channels(rgb)`` via
@@ -366,9 +384,10 @@ def region_opponent_embedding_distance(
     full image size.
     """
     return embedding_distance(
-        _opponent_embedding(query_rgb, query_window, coeffs, size),
+        _opponent_embedding(query_rgb, query_window, coeffs, size,
+                            windows),
         _opponent_embedding(reference_rgb, reference_window, coeffs,
-                            size))
+                            size, windows))
 
 
 # ------------------------------------------------------------ bundle
@@ -400,11 +419,14 @@ def pair_features(query_img: Matrix, query_segments: Sequence[int],
                   reference_window: int,
                   query_channels: Sequence[Matrix] = (),
                   reference_channels: Sequence[Matrix] = (),
-                  support_threshold: int = 8) -> VerificationFeatures:
+                  support_threshold: int = 8,
+                  windows: Sequence[Tuple[float, float, float, float]] = SEGMENT_WINDOWS) -> VerificationFeatures:
     """Compute all verification features for one candidate pair.
 
     ``query_window`` / ``reference_window`` are the winning window
-    pair from :func:`segment_match_search`. Colour channels are
+    pair from :func:`segment_match_search`; ``windows`` is the ladder
+    those indices belong to (v0.27: pass ``EXTENDED_SEGMENT_WINDOWS``
+    for extended-ladder matches). Colour channels are
     optional; without them ``color_nmad`` is NaN rather than a
     silently luma-only number.
     """
@@ -417,37 +439,44 @@ def pair_features(query_img: Matrix, query_segments: Sequence[int],
     opponent_emb4 = float("nan")
     if query_channels or reference_channels:
         color = region_color_mad(query_channels, query_window,
-                                 reference_channels, reference_window)
+                                 reference_channels, reference_window,
+                                 windows=windows)
         color_emb = region_color_embedding_distance(
             query_channels, query_window,
-            reference_channels, reference_window)
+            reference_channels, reference_window, windows=windows)
         color_emb4 = region_color_embedding_distance(
             query_channels, query_window,
-            reference_channels, reference_window, coeffs=4)
+            reference_channels, reference_window, coeffs=4,
+            windows=windows)
         if len(query_channels) == 3 and len(reference_channels) == 3:
             opponent_emb = region_opponent_embedding_distance(
                 query_channels, query_window,
-                reference_channels, reference_window)
+                reference_channels, reference_window, windows=windows)
             opponent_emb4 = region_opponent_embedding_distance(
                 query_channels, query_window,
-                reference_channels, reference_window, coeffs=4)
+                reference_channels, reference_window, coeffs=4,
+                windows=windows)
     return VerificationFeatures(
         segment_distance=support.best,
         support=support,
         nmad8=region_mad(query_img, query_window, reference_img,
-                         reference_window, size=8, normalize=True),
+                         reference_window, size=8, normalize=True,
+                         windows=windows),
         nmad16=region_mad(query_img, query_window, reference_img,
-                          reference_window, size=16, normalize=True),
+                          reference_window, size=16, normalize=True,
+                          windows=windows),
         nmad32=region_mad(query_img, query_window, reference_img,
-                          reference_window, size=32, normalize=True),
+                          reference_window, size=32, normalize=True,
+                          windows=windows),
         gradient_mad=region_gradient_mad(
-            query_img, query_window, reference_img, reference_window),
+            query_img, query_window, reference_img, reference_window,
+            windows=windows),
         embedding_distance=region_embedding_distance(
             query_img, query_window, reference_img, reference_window,
-            coeffs=8),
+            coeffs=8, windows=windows),
         embedding4_distance=region_embedding_distance(
             query_img, query_window, reference_img, reference_window,
-            coeffs=4),
+            coeffs=4, windows=windows),
         color_nmad=color,
         color_embedding_distance=color_emb,
         opponent_embedding_distance=opponent_emb,

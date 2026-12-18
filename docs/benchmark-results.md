@@ -539,3 +539,18 @@ Nhận xét: ba embedding trả lời ba câu hỏi khác nhau. Luma mù màu ho
 - **Tín hiệu khác**: opponent c8/s32 thr@R95 full 0,1467/0,1454/0,1093/0,1200; luma c4/s16 full 0,0013/0,0013/0,0051/0,0019 (dịch theo độ phân giải gốc, AUC 1,000), crop 0,0882/0,0740/0,1404/0,0999 với FPR@R95 0,006/0,003/0,010/0,006 so opponent 0,0000; RGB c4/s16 full 0,0019/0,0020/0,0063/0,0029.
 - **Sinh ứng viên là nút thắt**: segment recall crop lệch tâm 0,255/0,347/0,282/0,280; center78 0,988–1,000, corner78 0,940–0,998, wide_top70 0,902–1,000. Cặp ngẫu nhiên segment ≤8: 0/2.000 ba biến thể, 1/2.000 tiny64 (opponent cặp đó 1,5019).
 - Giới hạn: dương tính trồng hữu hạn họ biến đổi; âm tính ngẫu nhiên không điều kiện segment ≤8.
+
+## 21. Hàng đợi bẩn thang mở rộng 76 cửa sổ (v0.27)
+
+`benchmarks/bench_extended_dirty_queue.py` (~1.380 giây): tập con v0.9/v0.20 (1.000 test × 10.000 train CIFAR-10), băm thang mở rộng 76 cửa sổ một lần (570,6 giây, 51,9 ms/ảnh), segment-first chính xác ≤8 (760.000 cửa sổ index, 694.899.423 eval, ít hơn brute force 57,76 tỷ cặp cửa sổ 83×, 804,0 giây), kiểm chứng opponent c4/s16 + nMAD16 trên cặp cửa sổ thắng (4,9 giây/2.116 cặp) qua `windows=` mới. Hàng đợi chuẩn khôi phục từ tiền tố 35 hash (khoảng cách chuẩn tính lại từng cặp; mọi cặp chuẩn ≤8 nằm trong kết quả mở rộng ≤8).
+
+| ngưỡng | chuẩn 35w cặp/test/cùng nhãn | mở rộng 76w cặp/test/cùng nhãn |
+|---|---|---|
+| ≤4 | 29 / 20 (2,00%) / 0,862 | 50 / 30 (3,00%) / 0,800 |
+| ≤6 | 101 / 55 (5,50%) / 0,653 | 248 / 115 (11,50%) / 0,556 |
+| ≤8 | 701 / 284 (28,40%) / 0,455 | 2.116 / 568 (56,80%) / 0,362 |
+
+- Cặp mới ở ≤8 (khoảng cách chuẩn >8): 1.415 cặp, chạm 488 test (48,80%), cùng nhãn 0,315; cửa sổ thắng là cửa sổ lưới thêm vào ở 1.454/2.116 cặp mở rộng (1.415/1.415 cặp mới). Theo bậc khoảng cách mở rộng: =0: 4 cặp/1,000; =2: 14/1,000; =4: 32/0,688; =6: 198/0,495; =8: 1.868/0,336. Ngoại suy full 10k×50k ở ≤8: chuẩn ~35.050 cặp, mở rộng ~105.800 cặp.
+- Kiểm chứng hàng đợi mở rộng ≤8: opponent AUC 0,607, nMAD16 AUC 0,617 (chuẩn: 0,631/0,636; cặp mới riêng: 0,591/0,602). Opponent ≤0,026: 11 cặp/1,000; ≤0,035: 14/1,000; ≤0,075: 29/0,966 (chuẩn ≤0,075: 22/1,000). Cặp mới riêng: ≤0,026: 0 cặp; ≤0,035: 1/1,000; ≤0,075: 7/0,857. nMAD16 ≤15: mở rộng 192/0,573, chuẩn 79/0,696, cặp mới 113/0,487.
+- Đọc kết quả: thang mở rộng gấp 3 hàng đợi trần và chạm 56,80% test, nhưng tầng opponent cắt lũ mới gần như trọn vẹn — giá trị của thang là recall sinh ứng viên crop lệch tâm (v0.26: 0,255→0,988), không phải thêm cặp sạch vào hàng đợi duyệt tay. Vận hành đúng: segment mở rộng ≤8 → opponent ≤0,075 (hoặc ≤0,035 khi cần độ chính xác tuyệt đối theo proxy). Chi phí tìm kiếm 804 giây so 152 giây v0.9 cùng tập con.
+- Giới hạn: proxy cùng nhãn; một dataset; chưa đo thang mở rộng trên Tiny ImageNet; `scan`/CLI/cache chưa nối thang mở rộng.

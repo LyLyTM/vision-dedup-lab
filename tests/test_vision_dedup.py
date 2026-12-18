@@ -2559,5 +2559,92 @@ class TestShiftedWindows(unittest.TestCase):
             self.assertLessEqual(d_ext, d_base)
 
 
+class TestExtendedVerification(unittest.TestCase):
+    """v0.27: verification must accept extended-ladder window indices."""
+
+    def test_extended_window_region_and_embedding(self):
+        img = make_image(31)
+        other = brightness(img, 12)
+        win = len(EXTENDED_SEGMENT_WINDOWS) - 1  # >= 35, grid window
+        self.assertGreaterEqual(win, len(SEGMENT_WINDOWS))
+        # Without windows= the extended index is out of range...
+        with self.assertRaises(ValueError):
+            region_mad(img, win, other, win, normalize=True)
+        with self.assertRaises(ValueError):
+            region_embedding(img, win)
+        # ...with it, same-image windows verify as (near-)identical.
+        # Brightness +12 with clamping: nMAD ~0 but not exactly 0.
+        self.assertLess(region_mad(img, win, other, win,
+                                   normalize=True,
+                                   windows=EXTENDED_SEGMENT_WINDOWS),
+                        0.1)
+        self.assertLess(
+            region_embedding_distance(img, win, other, win,
+                                      windows=EXTENDED_SEGMENT_WINDOWS),
+            1e-6)  # DC dropped; only brightness clamping remains
+        rgb = [img, brightness(img, 5), brightness(img, -5)]
+        self.assertLess(
+            region_opponent_embedding_distance(
+                rgb, win, rgb, win, coeffs=4, size=16,
+                windows=EXTENDED_SEGMENT_WINDOWS), 1e-9)
+        self.assertLess(region_gradient_mad(
+            img, win, img, win, windows=EXTENDED_SEGMENT_WINDOWS), 1e-9)
+        self.assertLess(region_color_mad(
+            rgb, win, rgb, win, windows=EXTENDED_SEGMENT_WINDOWS), 1e-9)
+
+    def test_prefix_indices_unchanged(self):
+        # Extended ladder keeps the standard 35 first, so verification
+        # at a prefix index must equal the default-ladder value exactly.
+        img, other = make_image(32), make_image(33)
+        for win in (0, 5, 20, 34):
+            self.assertEqual(
+                region_mad(img, win, other, win, normalize=True),
+                region_mad(img, win, other, win, normalize=True,
+                           windows=EXTENDED_SEGMENT_WINDOWS))
+            self.assertEqual(
+                region_embedding(img, win, coeffs=4, size=16),
+                region_embedding(img, win, coeffs=4, size=16,
+                                 windows=EXTENDED_SEGMENT_WINDOWS))
+
+    def test_pair_features_and_verify_matches_extended(self):
+        img = make_image(34)
+        cropped = crop_frac(img, 0.15, 0.05, 0.85, 0.75)
+        q = segment_hashes(cropped, windows=EXTENDED_SEGMENT_WINDOWS)
+        r = segment_hashes(img, windows=EXTENDED_SEGMENT_WINDOWS)
+        result = segment_match_search({"q": q}, {"r": r},
+                                      segment_threshold=8)
+        self.assertEqual(len(result.matches), 1)
+        m = result.matches[0]
+        rgb_q = [cropped, cropped, cropped]
+        rgb_r = [img, img, img]
+        feats = pair_features(cropped, q, m.query_window,
+                              img, r, m.reference_window,
+                              rgb_q, rgb_r,
+                              windows=EXTENDED_SEGMENT_WINDOWS)
+        self.assertEqual(feats.segment_distance, m.segment_distance)
+        self.assertLess(feats.nmad16, 20.0)
+        kept = verify_segment_matches(
+            result.matches, lambda _i: cropped, lambda _i: img,
+            mad_threshold=25.0, normalize=True,
+            windows=EXTENDED_SEGMENT_WINDOWS)
+        self.assertEqual(len(kept), 1)
+        # A too-tight ladder for the winning indices must fail loudly,
+        # not silently verify the wrong region.
+        if max(m.query_window, m.reference_window) >= 35:
+            with self.assertRaises(ValueError):
+                verify_segment_matches(
+                    result.matches, lambda _i: cropped,
+                    lambda _i: img, mad_threshold=25.0,
+                    normalize=True)
+
+    def test_custom_ladder_verification(self):
+        img = make_image(35)
+        ladder = [(0.0, 0.0, 1.0, 1.0), (0.1, 0.2, 0.8, 0.9)]
+        self.assertLess(region_mad(img, 1, img, 1, windows=ladder),
+                        1e-9)
+        with self.assertRaises(ValueError):
+            region_mad(img, 2, img, 2, windows=ladder)
+
+
 if __name__ == "__main__":
     unittest.main()
