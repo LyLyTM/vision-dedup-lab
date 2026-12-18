@@ -1,7 +1,8 @@
 """Readers for public benchmark datasets in their raw on-disk form.
 
 Currently: the CIFAR-10 and CIFAR-100 binary releases, distributed at
-https://www.cs.toronto.edu/~kriz/cifar.html. CIFAR-10
+https://www.cs.toronto.edu/~kriz/cifar.html, and Tiny ImageNet-200
+(64x64 JPEGs, 200 classes; see the section at the bottom). CIFAR-10
 (``cifar-10-batches-bin/``) is five ``data_batch_*.bin`` training
 files plus ``test_batch.bin``, each record 3073 bytes: 1 label byte,
 then the red, green and blue 32x32 planes in row-major order.
@@ -198,3 +199,118 @@ def cifar100_label_names(directory: str) -> Tuple[List[str], List[str]]:
                   encoding="utf-8") as fh:
             return [line.strip() for line in fh if line.strip()]
     return _read("fine_label_names.txt"), _read("coarse_label_names.txt")
+
+
+# ----------------------------------------------------------------------
+# Tiny ImageNet-200: 64x64 JPEGs, 200 classes, 500 train + 50 val
+# images per class (the 10,000-image test split is unlabelled and is
+# skipped).  Distributed at http://cs231n.stanford.edu/tiny-imagenet-200.zip
+# Layout: ``wnids.txt`` (200 WordNet ids, defines label order),
+# ``words.txt`` (wnid -> gloss, all of WordNet), ``train/<wnid>/images/
+# *.JPEG``, ``val/images/*.JPEG`` with ``val/val_annotations.txt``
+# (filename, wnid, box).  Unlike CIFAR the pixels stay in JPEG files,
+# so this reader yields paths and leaves decoding to
+# ``hashes.load_grayscale`` / ``hashes.load_rgb`` (Pillow).  Two things
+# make it the next rung after CIFAR-100 (v0.23): images are 64x64
+# instead of 32x32, so segment windows carry 4x the pixels, and 200
+# balanced classes drop the random-pair same-label floor to 0.5%.
+
+TINY_IMAGENET_CLASSES = 200
+TINY_IMAGENET_SIZE = 64
+
+
+def tiny_imagenet_wnids(directory: str) -> List[str]:
+    """The 200 class WordNet ids in label order (``wnids.txt``)."""
+    with open(os.path.join(directory, "wnids.txt"), "r",
+              encoding="utf-8") as fh:
+        wnids = [line.strip() for line in fh if line.strip()]
+    if len(wnids) != len(set(wnids)):
+        raise ValueError("wnids.txt contains duplicate ids")
+    return wnids
+
+
+def tiny_imagenet_words(directory: str) -> dict:
+    """Map wnid -> human-readable gloss from ``words.txt``.
+
+    The file covers all of WordNet (~82k lines), not just the 200
+    classes; lines are ``wnid<TAB>gloss``.
+    """
+    words = {}
+    with open(os.path.join(directory, "words.txt"), "r",
+              encoding="utf-8") as fh:
+        for line in fh:
+            wnid, sep, gloss = line.rstrip("\n").partition("\t")
+            if sep:
+                words[wnid] = gloss
+    return words
+
+
+def iter_tiny_imagenet(
+        directory: str) -> Iterator[Tuple[str, int, int, str, str]]:
+    """Yield ``(split, index, label, wnid, path)`` per labelled image.
+
+    ``split`` is ``"train"`` (100,000 images: classes in ``wnids.txt``
+    order, filenames sorted within a class) then ``"val"`` (10,000
+    images, filenames sorted, labels from ``val_annotations.txt``).
+    ``label`` is the index into ``wnids.txt``.  Raises
+    ``FileNotFoundError`` for a missing piece of the layout and
+    ``ValueError`` if a val annotation names a wnid outside the 200
+    classes or an annotated file is absent from ``val/images``.
+    """
+    wnids = tiny_imagenet_wnids(directory)
+    label_of = {wnid: i for i, wnid in enumerate(wnids)}
+    index = 0
+    for wnid in wnids:
+        folder = os.path.join(directory, "train", wnid, "images")
+        for name in sorted(os.listdir(folder)):
+            if name.lower().endswith((".jpeg", ".jpg")):
+                yield "train", index, label_of[wnid], wnid, \
+                    os.path.join(folder, name)
+                index += 1
+    annotations = {}
+    with open(os.path.join(directory, "val", "val_annotations.txt"),
+              "r", encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 2:
+                continue
+            name, wnid = parts[0], parts[1]
+            if wnid not in label_of:
+                raise ValueError(
+                    f"val annotation for {name} names unknown wnid "
+                    f"{wnid}")
+            annotations[name] = wnid
+    val_folder = os.path.join(directory, "val", "images")
+    present = {name for name in os.listdir(val_folder)
+               if name.lower().endswith((".jpeg", ".jpg"))}
+    missing = sorted(set(annotations) - present)
+    if missing:
+        raise ValueError(
+            f"{len(missing)} annotated val images missing from "
+            f"val/images, first: {missing[0]}")
+    unannotated = sorted(present - set(annotations))
+    if unannotated:
+        raise ValueError(
+            f"{len(unannotated)} val images have no annotation, "
+            f"first: {unannotated[0]}")
+    index = 0
+    for name in sorted(annotations):
+        wnid = annotations[name]
+        yield "val", index, label_of[wnid], wnid, \
+            os.path.join(val_folder, name)
+        index += 1
+
+
+def tiny_imagenet_class_counts(directory: str) -> dict:
+    """Label histogram per split (paths only, no pixel decoding).
+
+    Returns ``{"train": [200 counts], "val": [200 counts]}``.  The
+    official release is exactly balanced (500 train / 50 val per
+    class), so any deviation means a partial extraction.
+    """
+    wnids = tiny_imagenet_wnids(directory)
+    counts = {"train": [0] * len(wnids), "val": [0] * len(wnids)}
+    for split, _index, label, _wnid, _path in \
+            iter_tiny_imagenet(directory):
+        counts[split][label] += 1
+    return counts

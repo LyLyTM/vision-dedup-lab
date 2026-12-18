@@ -41,7 +41,11 @@ from vision_dedup.datasets import (CIFAR10_CLASSES,          # noqa: E402
                                    cifar100_record_to_gray,
                                    cifar100_record_to_rgb,
                                    iter_cifar10_binary,
-                                   iter_cifar100_binary)
+                                   iter_cifar100_binary,
+                                   iter_tiny_imagenet,
+                                   tiny_imagenet_class_counts,
+                                   tiny_imagenet_wnids,
+                                   tiny_imagenet_words)
 from vision_dedup.verify import (color_embedding, embedding_distance,  # noqa: E402
                                  opponent_channels, pair_features,
                                  region_color_embedding_distance,
@@ -677,6 +681,92 @@ class TestCifar100BinaryReader(unittest.TestCase):
         self.assertEqual(counts["test"]["fine"][99], 1)
         self.assertEqual((len(fine_names), len(coarse_names)), (100, 20))
         self.assertEqual(fine_names[41], "fine41")
+
+
+class TestTinyImagenetReader(unittest.TestCase):
+    def _write_dataset(self, root, wnids=("n00000001", "n00000002"),
+                       train_files=None, val_annotations=None,
+                       val_files=None):
+        with open(os.path.join(root, "wnids.txt"), "w") as fh:
+            fh.write("\n".join(wnids) + "\n")
+        with open(os.path.join(root, "words.txt"), "w") as fh:
+            fh.write("n00000001\tfirst thing\nn00000002\tsecond\n"
+                     "n99999999\tnot a class\n")
+        train_files = train_files or {wnids[0]: ["a.JPEG", "b.JPEG"],
+                                      wnids[1]: ["c.JPEG"]}
+        for wnid, names in train_files.items():
+            folder = os.path.join(root, "train", wnid, "images")
+            os.makedirs(folder)
+            for name in names:
+                with open(os.path.join(folder, name), "wb") as fh:
+                    fh.write(b"jpeg-bytes")
+        os.makedirs(os.path.join(root, "val", "images"))
+        val_annotations = val_annotations or [
+            ("val_1.JPEG", wnids[1]), ("val_0.JPEG", wnids[0])]
+        with open(os.path.join(root, "val", "val_annotations.txt"),
+                  "w") as fh:
+            for name, wnid in val_annotations:
+                fh.write(f"{name}\t{wnid}\t0\t0\t10\t10\n")
+        for name in (val_files if val_files is not None
+                     else [n for n, _w in val_annotations]):
+            with open(os.path.join(root, "val", "images", name),
+                      "wb") as fh:
+                fh.write(b"jpeg-bytes")
+
+    def test_iter_order_labels_and_paths(self):
+        with tempfile.TemporaryDirectory() as root:
+            # wnids order (not alphabetical) defines label order.
+            self._write_dataset(root, wnids=("n00000002", "n00000001"))
+            rows = list(iter_tiny_imagenet(root))
+        self.assertEqual([(s, i, label, wnid)
+                          for s, i, label, wnid, _p in rows],
+                         [("train", 0, 0, "n00000002"),
+                          ("train", 1, 0, "n00000002"),
+                          ("train", 2, 1, "n00000001"),
+                          ("val", 0, 0, "n00000002"),
+                          ("val", 1, 1, "n00000001")])
+        self.assertTrue(rows[0][4].endswith(
+            os.path.join("train", "n00000002", "images", "a.JPEG")))
+        self.assertTrue(rows[3][4].endswith(
+            os.path.join("val", "images", "val_0.JPEG")))
+
+    def test_wnids_words_and_counts(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_dataset(root)
+            self.assertEqual(tiny_imagenet_wnids(root),
+                             ["n00000001", "n00000002"])
+            words = tiny_imagenet_words(root)
+            counts = tiny_imagenet_class_counts(root)
+        self.assertEqual(words["n00000001"], "first thing")
+        self.assertEqual(counts, {"train": [2, 1], "val": [1, 1]})
+
+    def test_unknown_val_wnid_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_dataset(
+                root, val_annotations=[("val_0.JPEG", "n12345678")])
+            with self.assertRaises(ValueError):
+                list(iter_tiny_imagenet(root))
+
+    def test_missing_and_unannotated_val_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_dataset(root, val_files=["val_0.JPEG"])
+            with self.assertRaises(ValueError):
+                list(iter_tiny_imagenet(root))
+        with tempfile.TemporaryDirectory() as root:
+            self._write_dataset(
+                root, val_files=["val_0.JPEG", "val_1.JPEG",
+                                 "val_2.JPEG"])
+            with self.assertRaises(ValueError):
+                list(iter_tiny_imagenet(root))
+
+    def test_duplicate_wnids_and_missing_layout_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_dataset(root, wnids=("n00000001", "n00000001"))
+            with self.assertRaises(ValueError):
+                tiny_imagenet_wnids(root)
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(FileNotFoundError):
+                list(iter_tiny_imagenet(root))
 
 
 class TestTwoStage(unittest.TestCase):

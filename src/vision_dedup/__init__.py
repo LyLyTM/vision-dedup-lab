@@ -22,7 +22,9 @@ from .datasets import (CIFAR10_CLASSES, cifar10_class_counts,
                        cifar10_record_to_gray, cifar10_record_to_rgb,
                        cifar100_class_counts, cifar100_label_names,
                        cifar100_record_to_gray, cifar100_record_to_rgb,
-                       iter_cifar10_binary, iter_cifar100_binary)
+                       iter_cifar10_binary, iter_cifar100_binary,
+                       iter_tiny_imagenet, tiny_imagenet_class_counts,
+                       tiny_imagenet_wnids, tiny_imagenet_words)
 from .twostage import (PairMatch, SegmentMatch, SegmentSearchResult,
                        TwoStageResult, VerifiedMatch, region_mad,
                        segment_index_search, segment_match_search,
@@ -35,7 +37,7 @@ from .verify import (VerificationFeatures, WindowSupport,
                      region_embedding, region_embedding_distance,
                      region_gradient_mad, window_support)
 
-__version__ = "0.23.0"
+__version__ = "0.24.0"
 __all__ = [
     "BKTree", "MultiIndex", "UnionFind", "HASHERS", "SEGMENT_WINDOWS",
     "Evidence", "WindowMatch", "explain_images", "explain_pair",
@@ -57,6 +59,8 @@ __all__ = [
     "cifar100_class_counts", "cifar100_label_names",
     "cifar100_record_to_gray", "cifar100_record_to_rgb",
     "iter_cifar10_binary", "iter_cifar100_binary",
+    "iter_tiny_imagenet", "tiny_imagenet_class_counts",
+    "tiny_imagenet_wnids", "tiny_imagenet_words",
     "PairMatch", "TwoStageResult",
     "segment_index_search", "two_stage_search", "SegmentMatch",
     "SegmentSearchResult", "VerifiedMatch", "region_mad",

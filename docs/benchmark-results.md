@@ -493,3 +493,24 @@ Nhận xét: ba embedding trả lời ba câu hỏi khác nhau. Luma mù màu ho
 - **Hàng đợi bẩn chủ yếu va chạm**: segment ≤8 tập con 741 cặp same-fine 0,189/coarse 0,271, implied 0,18/0,23 (CIFAR-10: 701 cặp 0,455, implied 0,39); cầu thang d=2/4/6/8: 1,000 (6) / 0,526 (19) / 0,236 (110) / 0,162 (606). Opponent c4/s16 AUC same-fine 0,681, segment 0,580; opponent ≤0,026: 8 cặp 1,000, ≤0,035: 14 cặp 1,000, ≤0,05: 18/0,944, ≤0,075: 32/0,750, ≤0,10: 44/0,636.
 - **aHash/dHash**: aHash ≤8 544.081 cặp chạm 51,37% test same-fine 0,073, implied fine 0,063 vs coarse 0,175 — va chạm thiên cùng siêu lớp, giả định đều theo lớp gãy; dHash ≤8 4.027 cặp chạm 4,96% same-fine 0,356. MAD trung vị ≤4: 13,4; 5–8: 21,6; 9–12: 54,5 (mẫu cap 4.000 cặp đầu theo thứ tự test); ngẫu nhiên 73,9.
 - Giới hạn: implied trùng là suy luận proxy; tỉ lệ trùng gốc hai dataset khác nhau; nhãn thật cần verdict tay.
+
+## 19. Tiny ImageNet-200: 64×64, 200 lớp (v0.24)
+
+`benchmarks/bench_tiny_imagenet.py` (~1.240 giây, cần Pillow): toàn bộ 110.000 ảnh có nhãn (100.000 train + 10.000 val, reader mới `iter_tiny_imagenet`), giải mã JPEG 0,71 ms/ảnh, aHash/dHash/pHash 50/45/720 µs/ảnh, segment subset 11.000 ảnh 270,4 giây, trùng tuyệt đối SHA-1 file + grayscale, sàn ngẫu nhiên đo 200.000 cặp same-label 0,0049 (sàn 0,005), cặp cross-split theo bán kính, hàng đợi bẩn segment-first 1.000×10.000, biến đổi trồng 300 ảnh val.
+
+| pHash ≤r | cặp | val chạm | cùng nhãn |
+|---|---|---|---|
+| 0 | 7 | 7 (0,07%) | 0,000 |
+| 4 | 8 | 8 (0,08%) | 0,125 |
+| 6 | 16 | 15 (0,15%) | 0,125 |
+| 8 | 58 | 48 (0,48%) | 0,052 |
+| 10 | 413 | 328 (3,28%) | 0,039 |
+| 12 | 3.523 | 2.333 (23,33%) | 0,020 |
+
+Đọc kết quả:
+
+- **Trùng tuyệt đối toàn khác nhãn**: 7 cross-split + 20 nội bộ train, 0 cặp cùng lớp (banana/lemon/orange, beer bottle/pop bottle, brain coral/coral reef, slug/snail, black widow/spider web, flagpole/pole, fur coat/miniskirt, black stork/goose...). Giả định trùng-cùng-nhãn của implied-duplicate v0.23 gãy tại đây; 7 cặp pHash d=0 cùng nhãn 0,000 là đúng 7 trùng cross-split. Nội bộ pHash ≤8: train 229 cặp/403 ảnh cùng nhãn 0,061, val 4 cặp/0,000.
+- **Ít trùng gần cross-split**: pHash ≤8 chạm 0,48% val cùng nhãn 0,052 (3/58) so CIFAR-100 3,45%/0,901; NN histogram d=0:7, 4:1, 6:7, 8:33, 10:280, 12:2.005, >12:7.667; đồng thuận d=6: 0,143, d=8: 0,030, d=10: 0,036, d=12: 0,015. aHash ≤8: 434.707 cặp chạm 37,67% cùng nhãn 0,017; dHash ≤8: 487 cặp chạm 0,97% cùng nhãn 0,029, ≤10: 2.108/0,026. MAD trung vị ≤4: 0,0, 5–8: 50,8, 9–12: 61,6, ngẫu nhiên 74,2.
+- **Hàng đợi bẩn**: segment ≤8 271 cặp cùng nhãn 0,026 (7 cặp; CIFAR-10 701/0,455, CIFAR-100 741/0,189); ≤6: 22 cặp/0,045, cầu thang d=2: 0,000 (1), d=4: 0,000 (1), d=6: 0,050 (20), d=8: 0,024 (249). Opponent c4/s16 AUC 0,727 (7 dương tính), segment AUC 0,531; opponent ≤0,075 giữ 0 cặp, ≤0,10 giữ 2 cặp khác nhãn — cut-off CIFAR không chuyển qua.
+- **Trồng trên 300 val thật**: quang học pHash ≤8 recall brightness/contrast/blur 1,000, noise/bright+noise 0,997, crop_shift 0,073 (trung vị 14); crop segment ≤8: center78/66/59, wide, tall75/left70 1,000, corner78/BR74 0,977, wide_top70/tall_right70 0,997, wide_bottom70 0,990, wide_center59 0,960, crop_shift 0,983, offcenter **0,270** (trung vị 10, tổng hợp 0,883).
+- Giới hạn: proxy cùng nhãn đếm thiếu trùng (trùng tuyệt đối khác nhãn), dương tính 3–7 cặp nên tỉ lệ nhiễu, chưa có verdict tay.
