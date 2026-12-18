@@ -170,25 +170,41 @@ def region_color_mad(query_channels: Sequence[Matrix], query_window: int,
     return total / len(query_channels)
 
 
-def region_embedding(img: Matrix, window: int,
-                     coeffs: int = 8) -> Tuple[float, ...]:
-    """Light DCT embedding of one ladder window.
-
-    The window is resized to 32x32 (the pHash working size), its
-    low-frequency ``coeffs`` x ``coeffs`` DCT block is taken, the DC
-    term dropped (brightness invariance), and the rest L2-normalised.
-    This is exactly the information pHash thresholds into bits, kept
-    continuous. A flat window has no AC energy and embeds to zeros.
-    """
+def _check_coeffs_size(coeffs: int, size: int) -> None:
     if coeffs < 2 or coeffs > 32:
         raise ValueError(f"coeffs must be in [2, 32], got {coeffs}")
+    if size < coeffs or size > 64:
+        raise ValueError(
+            f"size must be in [coeffs, 64], got size={size} "
+            f"coeffs={coeffs}")
+
+
+def region_embedding(img: Matrix, window: int,
+                     coeffs: int = 8,
+                     size: int = 32) -> Tuple[float, ...]:
+    """Light DCT embedding of one ladder window.
+
+    The window is resized to ``size`` x ``size`` (32, the pHash
+    working size, by default), its low-frequency ``coeffs`` x
+    ``coeffs`` DCT block is taken, the DC term dropped (brightness
+    invariance), and the rest L2-normalised. This is exactly the
+    information pHash thresholds into bits, kept continuous. A flat
+    window has no AC energy and embeds to zeros.
+
+    A smaller ``size`` (v0.14) attacks the resize cost that dominates
+    small-``coeffs`` verification, at a price: ``coeffs`` of a 16x16
+    DCT reach twice the relative frequency of the same block of a
+    32x32 DCT, so distances/thresholds are not interchangeable
+    between sizes -- recalibrate (benchmarks/bench_coeffs_cifar10.py).
+    """
+    _check_coeffs_size(coeffs, size)
     _check_window("window", window)
-    return _embedding_of_small(_window_pixels(img, window, 32), coeffs)
+    return _embedding_of_small(_window_pixels(img, window, size), coeffs)
 
 
 def _embedding_of_small(small: Matrix,
                         coeffs: int) -> Tuple[float, ...]:
-    """DCT embedding of an already-resized 32x32 plane."""
+    """DCT embedding of an already-resized square plane."""
     dct = _dct2d_low(small, coeffs)
     flat = [dct[y][x] for y in range(coeffs) for x in range(coeffs)][1:]
     norm = math.sqrt(sum(v * v for v in flat))
@@ -220,17 +236,19 @@ def embedding_distance(a: Sequence[float], b: Sequence[float]) -> float:
 def region_embedding_distance(query_img: Matrix, query_window: int,
                               reference_img: Matrix,
                               reference_window: int,
-                              coeffs: int = 8) -> float:
+                              coeffs: int = 8,
+                              size: int = 32) -> float:
     """Cosine distance between the DCT embeddings of two windows."""
     return embedding_distance(
-        region_embedding(query_img, query_window, coeffs),
-        region_embedding(reference_img, reference_window, coeffs))
+        region_embedding(query_img, query_window, coeffs, size),
+        region_embedding(reference_img, reference_window, coeffs, size))
 
 
 # ------------------------------------------------- colour embedding
 def color_embedding(channels: Sequence[Matrix], window: int,
                     coeffs: int = 8,
                     weights: Sequence[float] | None = None,
+                    size: int = 32,
                     ) -> Tuple[float, ...]:
     """Per-channel DCT embedding of one ladder window (v0.12).
 
@@ -259,7 +277,7 @@ def color_embedding(channels: Sequence[Matrix], window: int,
     for chan, weight in zip(channels, weights):
         scale = math.sqrt(weight)
         out.extend(scale * v
-                   for v in region_embedding(chan, window, coeffs))
+                   for v in region_embedding(chan, window, coeffs, size))
     return tuple(out)
 
 
@@ -267,14 +285,16 @@ def region_color_embedding_distance(
         query_channels: Sequence[Matrix], query_window: int,
         reference_channels: Sequence[Matrix], reference_window: int,
         coeffs: int = 8,
-        weights: Sequence[float] | None = None) -> float:
+        weights: Sequence[float] | None = None,
+        size: int = 32) -> float:
     """Cosine distance between per-channel DCT embeddings."""
     if len(query_channels) != len(reference_channels):
         raise ValueError("channel sequences must have equal length")
     return embedding_distance(
-        color_embedding(query_channels, query_window, coeffs, weights),
+        color_embedding(query_channels, query_window, coeffs, weights,
+                        size),
         color_embedding(reference_channels, reference_window, coeffs,
-                        weights))
+                        weights, size))
 
 
 def opponent_channels(
@@ -299,19 +319,19 @@ def opponent_channels(
     return y_plane, rg_plane, by_plane
 
 def _opponent_embedding(rgb: Sequence[Matrix], window: int,
-                        coeffs: int) -> Tuple[float, ...]:
+                        coeffs: int,
+                        size: int = 32) -> Tuple[float, ...]:
     if len(rgb) != 3:
         raise ValueError("opponent embedding needs exactly 3 planes")
-    if coeffs < 2 or coeffs > 32:
-        raise ValueError(f"coeffs must be in [2, 32], got {coeffs}")
+    _check_coeffs_size(coeffs, size)
     _check_window("window", window)
     # The opponent transform is a per-pixel linear combination and
     # bilinear resize is linear, so they commute: resize each RGB
-    # plane's window to 32x32 first, then form opponent planes at
-    # 32x32, instead of converting the full-resolution image and
+    # plane's window to size x size first, then form opponent planes
+    # there, instead of converting the full-resolution image and
     # resizing three full planes. Same embedding (up to float
     # rounding), a fraction of the work on large images.
-    small = [_window_pixels(chan, window, 32) for chan in rgb]
+    small = [_window_pixels(chan, window, size) for chan in rgb]
     out: list[float] = []
     for plane in opponent_channels(small):
         out.extend(_embedding_of_small(plane, coeffs))
@@ -321,17 +341,20 @@ def _opponent_embedding(rgb: Sequence[Matrix], window: int,
 def region_opponent_embedding_distance(
         query_rgb: Sequence[Matrix], query_window: int,
         reference_rgb: Sequence[Matrix], reference_window: int,
-        coeffs: int = 8) -> float:
+        coeffs: int = 8,
+        size: int = 32) -> float:
     """Cosine distance between opponent-plane DCT embeddings (v0.13).
 
     Numerically equal to embedding ``opponent_channels(rgb)`` via
-    :func:`region_color_embedding_distance`, but the opponent planes
-    are formed after the window resize (the two linear operations
-    commute), so cost no longer scales with full image size.
+    :func:`region_color_embedding_distance` at the same ``size``,
+    but the opponent planes are formed after the window resize (the
+    two linear operations commute), so cost no longer scales with
+    full image size.
     """
     return embedding_distance(
-        _opponent_embedding(query_rgb, query_window, coeffs),
-        _opponent_embedding(reference_rgb, reference_window, coeffs))
+        _opponent_embedding(query_rgb, query_window, coeffs, size),
+        _opponent_embedding(reference_rgb, reference_window, coeffs,
+                            size))
 
 
 # ------------------------------------------------------------ bundle

@@ -57,6 +57,7 @@ class ScanReport:
     verify_color_embedding_max: Optional[float] = None  # v0.12
     verify_opponent_embedding_max: Optional[float] = None  # v0.12
     verify_coeffs: int = 8  # v0.13 DCT block size for embedding checks
+    verify_size: int = 32  # v0.14 window resize size for embedding checks
     candidates_before_verify: int = 0
     rejected_pairs: List[Tuple[str, str, int]] = field(default_factory=list)
     verification: Dict[Tuple[str, str], dict] = field(default_factory=dict)
@@ -115,6 +116,7 @@ class ScanReport:
                 "opponent_embedding_max":
                     self.verify_opponent_embedding_max,
                 "coeffs": self.verify_coeffs,
+                "size": self.verify_size,
                 "candidates_before_verify": self.candidates_before_verify,
                 "kept_pairs": len(self.pairs),
                 "rejected_pairs": [
@@ -155,7 +157,8 @@ class ScanReport:
                 f"embedding màu ≤ {self.verify_color_embedding_max}, "
                 f"embedding opponent ≤ "
                 f"{self.verify_opponent_embedding_max} "
-                f"(hệ số DCT {self.verify_coeffs}×{self.verify_coeffs}) — "
+                f"(hệ số DCT {self.verify_coeffs}×{self.verify_coeffs}, "
+                f"resize {self.verify_size}×{self.verify_size}) — "
                 f"{self.candidates_before_verify} ứng viên → "
                 f"{len(self.pairs)} cặp giữ lại, "
                 f"{len(self.rejected_pairs)} cặp bị loại")
@@ -311,7 +314,8 @@ def _verify_candidates(report: ScanReport,
             kept.append((a, b, dist))
             continue
         emb = region_embedding_distance(img_a, win_a, img_b, win_b,
-                                        coeffs=report.verify_coeffs)
+                                        coeffs=report.verify_coeffs,
+                                        size=report.verify_size)
         nmad = region_mad(img_a, win_a, img_b, win_b, size=16,
                           normalize=True)
         entry["embedding_distance"] = round(emb, 6)
@@ -334,14 +338,16 @@ def _verify_candidates(report: ScanReport,
                 if report.verify_color_embedding_max is not None:
                     colour = region_color_embedding_distance(
                         rgb_a, win_a, rgb_b, win_b,
-                        coeffs=report.verify_coeffs)
+                        coeffs=report.verify_coeffs,
+                        size=report.verify_size)
                     entry["color_embedding_distance"] = round(colour, 6)
                     if colour > report.verify_color_embedding_max:
                         ok = False
                 if report.verify_opponent_embedding_max is not None:
                     opponent = region_opponent_embedding_distance(
                         rgb_a, win_a, rgb_b, win_b,
-                        coeffs=report.verify_coeffs)
+                        coeffs=report.verify_coeffs,
+                        size=report.verify_size)
                     entry["opponent_embedding_distance"] = \
                         round(opponent, 6)
                     if opponent > report.verify_opponent_embedding_max:
@@ -362,6 +368,7 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
          verify_color_embedding_max: Optional[float] = None,
          verify_opponent_embedding_max: Optional[float] = None,
          verify_coeffs: int = 8,
+         verify_size: int = 32,
          ) -> ScanReport:
     """Scan `root` for near-duplicates.
 
@@ -401,12 +408,23 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
     block size (2..32, default 8) shared by every embedding check --
     smaller blocks (e.g. 4) verify cheaper at some separation cost;
     thresholds must be recalibrated when it changes (see
-    benchmarks/bench_coeffs_tradeoff.py).
+    benchmarks/bench_coeffs_tradeoff.py). v0.14 adds ``verify_size``:
+    the window resize size (coeffs..64, default 32) shared by every
+    embedding check. Calibrated on CIFAR-10 (see
+    benchmarks/bench_coeffs_cifar10.py): coeffs=4 at size=16 matches
+    coeffs=8 at size=32 separation at ~1/3 the embedding cost, with
+    its own thresholds; defaults stay 8/32 so existing thresholds
+    keep their meaning.
     """
     if not isinstance(verify_coeffs, int) \
             or isinstance(verify_coeffs, bool) \
             or not 2 <= verify_coeffs <= 32:
         raise ValueError("verify_coeffs must be an int in [2, 32]")
+    if not isinstance(verify_size, int) \
+            or isinstance(verify_size, bool) \
+            or not verify_coeffs <= verify_size <= 64:
+        raise ValueError(
+            "verify_size must be an int in [verify_coeffs, 64]")
     if method not in ("ahash", "dhash", "phash", "segment"):
         raise ValueError(f"unknown method {method!r}")
     if (verify_embedding_max is not None or verify_nmad_max is not None
@@ -437,7 +455,8 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
                         verify_color_embedding_max,
                         verify_opponent_embedding_max=
                         verify_opponent_embedding_max,
-                        verify_coeffs=verify_coeffs)
+                        verify_coeffs=verify_coeffs,
+                        verify_size=verify_size)
     old_entries = _load_cache(cache_path, method)
     new_entries: dict = {}
     tree = MultiIndex()

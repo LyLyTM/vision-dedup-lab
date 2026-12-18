@@ -1332,5 +1332,101 @@ class TestCoeffsTradeoff(unittest.TestCase):
                           "--verify-coeffs", "99"])
 
 
+class TestEmbeddingResizeSize(unittest.TestCase):
+    """v0.14: size= resize for small-coeffs verification."""
+
+    def _colour(self, seed):
+        base = make_image(seed)
+        tint = make_image(seed + 7000)
+        r = [[min(255.0, 0.75 * base[y][x] + 0.45 * tint[y][x])
+              for x in range(96)] for y in range(96)]
+        return (r, base, make_image(seed + 9000))
+
+    def test_default_size_unchanged_and_small_size_shape(self):
+        img = make_image(61)
+        self.assertEqual(region_embedding(img, 0, coeffs=4),
+                         region_embedding(img, 0, coeffs=4, size=32))
+        small = region_embedding(img, 0, coeffs=4, size=16)
+        self.assertEqual(len(small), 15)
+        self.assertAlmostEqual(
+            sum(v * v for v in small), 1.0, places=9)
+        # Same image, same window: distance 0 at any size; a crop of
+        # itself stays much closer than an unrelated image.
+        crop = crop_frac(img, .11, .11, .89, .89)
+        other = make_image(62)
+        for size in (16, 24, 32):
+            self.assertEqual(region_embedding_distance(
+                img, 0, img, 0, coeffs=4, size=size), 0.0)
+            self.assertLess(
+                region_embedding_distance(img, 0, crop, 0,
+                                          coeffs=4, size=size),
+                region_embedding_distance(img, 0, other, 0,
+                                          coeffs=4, size=size))
+
+    def test_colour_and_opponent_small_size(self):
+        a, b = self._colour(63), self._colour(64)
+        for size in (16, 32):
+            fast = region_opponent_embedding_distance(
+                a, 3, b, 5, coeffs=4, size=size)
+            slow = region_color_embedding_distance(
+                opponent_channels(a), 3, opponent_channels(b), 5,
+                coeffs=4, size=size)
+            self.assertAlmostEqual(fast, slow, places=9)
+            self.assertEqual(len(color_embedding(
+                a, 0, coeffs=4, size=size)), 45)
+            # Per-channel gain still cancels at size 16.
+            gained = tuple([[v * g for v in row] for row in chan]
+                           for chan, g in zip(a, (1.25, 1.0, 0.75)))
+            self.assertAlmostEqual(
+                region_color_embedding_distance(
+                    a, 0, gained, 0, coeffs=4, size=size),
+                0.0, places=9)
+
+    def test_scan_verify_size(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "train"))
+            os.makedirs(os.path.join(root, "test"))
+            img = make_image(67)
+            write_pgm(img, os.path.join(root, "train", "a.pgm"))
+            write_pgm(crop_frac(img, .11, .11, .89, .89),
+                      os.path.join(root, "test", "a_crop.pgm"))
+            report = scan(root, method="segment", threshold=8,
+                          verify_embedding_max=0.5, verify_coeffs=4,
+                          verify_size=16)
+            self.assertEqual(report.verify_size, 16)
+            self.assertEqual(
+                report.to_dict()["verification_filter"]["size"], 16)
+            self.assertIn("16×16", report.to_markdown())
+            for bad in (3, 65, 16.5, True):
+                with self.assertRaises(ValueError):
+                    scan(root, method="segment", verify_coeffs=4,
+                         verify_size=bad)
+            out = os.path.join(root, "r.json")
+            code = cli_main(["scan", root, "--method", "segment",
+                             "--verify-embedding", "0.5",
+                             "--verify-coeffs", "4",
+                             "--verify-size", "16",
+                             "--format", "json", "--output", out])
+            self.assertEqual(code, 0)
+            with open(out, encoding="utf-8") as fh:
+                self.assertEqual(
+                    json.load(fh)["verification_filter"]["size"], 16)
+            with self.assertRaises(SystemExit):
+                cli_main(["scan", root, "--method", "segment",
+                          "--verify-coeffs", "8", "--verify-size", "4"])
+
+    def test_bad_coeffs_size_rejected(self):
+        img = make_image(65)
+        a = self._colour(66)
+        for coeffs, size in ((8, 4), (4, 3), (4, 65), (1, 16)):
+            with self.assertRaises(ValueError):
+                region_embedding(img, 0, coeffs=coeffs, size=size)
+            with self.assertRaises(ValueError):
+                region_opponent_embedding_distance(
+                    a, 0, a, 0, coeffs=coeffs, size=size)
+            with self.assertRaises(ValueError):
+                color_embedding(a, 0, coeffs=coeffs, size=size)
+
+
 if __name__ == "__main__":
     unittest.main()

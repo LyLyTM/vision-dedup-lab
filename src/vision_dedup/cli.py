@@ -61,6 +61,13 @@ def main(argv: list[str] | None = None) -> int:
                              "chứng embedding (2..32, mặc định 8; "
                              "4 rẻ hơn nhưng phải hiệu chuẩn lại "
                              "ngưỡng)")
+    p_scan.add_argument("--verify-size", type=int, default=32,
+                        metavar="N",
+                        help="kích thước resize cửa sổ NxN cho kiểm "
+                             "chứng embedding (coeffs..64, mặc định "
+                             "32; v0.14 CIFAR-10: coeffs 4 + size 16 "
+                             "ngang coeffs 8 + size 32 mà rẻ ~3 lần, "
+                             "ngưỡng riêng)")
     p_scan.add_argument("--fail-on-leakage", action="store_true",
                         help="thoát mã 2 nếu phát hiện rò rỉ (dùng cho CI)")
 
@@ -145,6 +152,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--verify-opponent-embedding phải nằm trong 0..2")
     if not 2 <= args.verify_coeffs <= 32:
         parser.error("--verify-coeffs phải nằm trong 2..32")
+    if not args.verify_coeffs <= args.verify_size <= 64:
+        parser.error("--verify-size phải nằm trong coeffs..64")
     report = scan(args.root, method=args.method, threshold=threshold,
                   cache_path=args.cache,
                   verify_embedding_max=args.verify_embedding,
@@ -152,7 +161,8 @@ def main(argv: list[str] | None = None) -> int:
                   verify_color_embedding_max=args.verify_color_embedding,
                   verify_opponent_embedding_max=
                   args.verify_opponent_embedding,
-                  verify_coeffs=args.verify_coeffs)
+                  verify_coeffs=args.verify_coeffs,
+                  verify_size=args.verify_size)
     text = (json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
             if args.format == "json" else report.to_markdown())
     if args.output:

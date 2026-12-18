@@ -352,3 +352,38 @@ Nhận xét: ba embedding trả lời ba câu hỏi khác nhau. Luma mù màu ho
 - **Chi phí không tỉ lệ với số chiều**: opponent coeffs 4 rẻ hơn 8 chỉ 3,61 vs 5,02 ms/cặp (1,39×) dù chiều ít hơn 4,2×, vì resize cửa sổ về 32×32 và DCT khối thấp chi phối. Muốn kiểm chứng rẻ hơn nữa phải tấn công resize (ví dụ resize thẳng về 16×16 cho coeffs nhỏ — chưa đo, đổi ngưỡng).
 - **Opponent đường nhanh giống hệt, nhanh ~1,9×**: biến đổi opponent tuyến tính từng pixel hoán đổi với resize song tuyến tuyến tính, nên dựng mặt phẳng opponent sau resize 32×32 cho cùng embedding (test khớp 1e-9, benchmark khoảng cách trùng từng số in). Lợi thế tăng theo kích thước ảnh gốc vì đường cũ dựng opponent toàn ảnh.
 - Giới hạn: tổng hợp 96×96 tách dễ hơn CIFAR-10 32×32 nhiều (mục 11 opponent AUC trồng 1,000 nhưng điểm vận hành vẫn phải đánh đổi recall); chưa hạ mặc định verify_coeffs=8 cho tới khi coeffs 3–4 được hiệu chuẩn trên dữ liệu thật.
+
+## 13. Hiệu chuẩn coeffs nhỏ + resize 16×16 trên CIFAR-10 (v0.14)
+
+`benchmarks/bench_coeffs_cifar10.py` (~601 giây): đúng tập con chính xác 1.000 test × 10.000 train và crop trồng 300 ảnh như v0.9–v0.12 — segment ≤8 cho 701 cặp ứng viên (319 cùng nhãn / 382 khác nhãn), crop trồng gộp 1.063/1.200 cặp qua tiền điều kiện segment, luật v0.9 (nMAD16 ≤15) giữ 79 cặp recall trồng 0,876. Mỗi biến thể (luma/RGB/opponent × coeffs 2/3/4/6/8 resize 32 + coeffs 3/4/8 resize 16) đo: AUC tách crop trồng khỏi cặp khác nhãn, điểm vận hành recall trồng 0,75, AND với luật v0.9 giữ 95% crop trồng của luật gốc, recall cân bằng trắng tại ngưỡng gộp, chi phí embedding đo trên cache miss (ms/ảnh-cửa sổ):
+
+| Biến thể | AUC trồng | AUC cùng nhãn | Ngưỡng @0,75 | Cặp giữ | Cùng nhãn | AND ngưỡng | AND cặp | WB recall | ms/item |
+|---|---|---|---|---|---|---|---|---|---|
+| luma c2/s32 | 0,939 | 0,654 | 0,013 | 96 | 0,729 | 0,066 | 42 | 0,990 | 0,35 |
+| luma c3/s32 | 0,992 | 0,672 | 0,018 | 36 | 0,944 | 0,040 | 21 | 0,993 | 0,41 |
+| luma c4/s32 | 0,997 | 0,680 | 0,024 | 23 | 1,000 | 0,043 | 19 | 1,000 | 0,45 |
+| luma c8/s32 | 0,997 | 0,695 | 0,045 | 21 | 1,000 | 0,072 | 19 | 1,000 | 0,70 |
+| luma c4/s16 | 0,997 | 0,679 | 0,023 | 22 | 1,000 | 0,045 | 19 | 1,000 | 0,16 |
+| rgb c2/s32 | 0,964 | 0,660 | 0,017 | 70 | 0,814 | 0,062 | 32 | 0,977 | 1,03 |
+| rgb c3/s32 | 0,997 | 0,677 | 0,019 | 31 | 1,000 | 0,041 | 19 | 0,993 | 1,17 |
+| rgb c4/s32 | 0,999 | 0,683 | 0,024 | 22 | 1,000 | 0,043 | 18 | 0,993 | 1,33 |
+| rgb c6/s32 | 0,999 | 0,692 | 0,034 | 21 | 1,000 | 0,060 | 19 | 0,997 | 1,70 |
+| rgb c8/s32 | 0,999 | 0,694 | 0,045 | 20 | 1,000 | 0,070 | 19 | 0,997 | 2,11 |
+| rgb c3/s16 | 0,996 | 0,677 | 0,018 | 29 | 1,000 | 0,041 | 19 | 0,993 | 0,42 |
+| rgb c4/s16 | 0,999 | 0,683 | 0,024 | 22 | 1,000 | 0,044 | 18 | 0,993 | 0,48 |
+| rgb c8/s16 | 0,998 | 0,693 | 0,045 | 22 | 1,000 | 0,074 | 19 | 0,997 | 0,82 |
+| opponent c2/s32 | 0,987 | 0,583 | 0,023 | 23 | 0,870 | 0,098 | 18 | 0,889 | 1,45 |
+| opponent c3/s32 | 0,999 | 0,620 | 0,021 | 9 | 1,000 | 0,051 | 12 | 0,153 | 1,50 |
+| opponent c4/s32 | 0,999 | 0,631 | 0,027 | 11 | 1,000 | 0,054 | 11 | 0,147 | 1,62 |
+| opponent c6/s32 | 0,999 | 0,633 | 0,040 | 10 | 1,000 | 0,074 | 13 | 0,187 | 1,99 |
+| opponent c8/s32 | 1,000 | 0,634 | 0,052 | 10 | 1,000 | 0,095 | 12 | 0,263 | 2,40 |
+| opponent c3/s16 | 0,999 | 0,620 | 0,021 | 10 | 1,000 | 0,050 | 12 | 0,153 | 0,50 |
+| opponent c4/s16 | 0,999 | 0,631 | 0,026 | 10 | 1,000 | 0,057 | 11 | 0,143 | 0,55 |
+| opponent c8/s16 | 0,999 | 0,635 | 0,052 | 10 | 1,000 | 0,095 | 12 | 0,263 | 0,88 |
+
+Đọc kết quả:
+
+- **Coeffs 4 ngang coeffs 8 trên dữ liệu thật**: cả ba tín hiệu AUC trồng chênh ≤0,001, cặp giữ chênh 1–2 cặp đều cùng nhãn 1,000, AND với luật v0.9 chênh ≤1 cặp. Kết luận tổng hợp v0.13 đứng vững ở 32×32 thật. Coeffs 3 còn dùng được (opponent 9 cặp — ít nhất bảng — nhưng RGB 31/luma 36 cặp cùng nhãn 0,944), coeffs 2 sụp rõ (luma AUC 0,939, RGB 70 cặp 0,814): 3 chiều/mặt phẳng không đủ tách va chạm thật.
+- **Resize 16×16 là thắng lợi chi phí sạch**: coeffs 4/size 16 trùng coeffs 4/size 32 ở AUC (0,999/0,999), cặp giữ (22/10 so 22/11), AND (18/11 cả hai) và ngưỡng gần như không đổi (RGB 0,024/0,024, opponent 0,026/0,027), nhưng embedding rẻ 2,8–2,9× (RGB 1,33→0,48 ms, opponent 1,62→0,55, luma 0,45→0,16). Coeffs 8/size 16 cũng ngang coeffs 8/size 32 rẻ 2,7×. Lý do ngưỡng không đổi: khối coeffs của DCT 16 chạm tần số tương đối gấp đôi, nhưng resize song tuyến xuống 16 đã lọc thông thấp tương đương — hai hiệu ứng bù nhau ở thang này. So mặc định cũ coeffs 8/size 32, cấu hình coeffs 4/size 16 rẻ ~4,4× mỗi embedding opponent (2,40→0,55 ms) cùng chất lượng vận hành.
+- **Đánh đổi duy nhất**: opponent coeffs nhỏ phạt sửa màu nặng hơn (cân bằng trắng recall 0,143–0,153 ở coeffs 3–4 so 0,263 ở coeffs 8; crop+cân bằng trắng 0,047–0,080 so 0,083) và crop+sáng+nhiễu nhỉnh hơn một chút (0,493–0,527 so 0,480). RGB giữ cân bằng trắng 0,993 mọi coeffs ≥3. Định nghĩa "trùng" vẫn quyết định tín hiệu như v0.12.
+- Khuyến nghị: giữ mặc định coeffs 8/size 32 (ngưỡng cũ không đổi nghĩa), quét lớn dùng `--verify-coeffs 4 --verify-size 16` với ngưỡng CIFAR-10 ở trên; dataset khác chạy lại benchmark này. Giới hạn: một dataset 32×32, cùng nhãn là proxy độ chính xác, ảnh lớn hơn (resize từ 96×96+ xuống 16 mất chi tiết hơn) chưa đo — coeffs/size tối ưu có thể dịch theo độ phân giải gốc.
