@@ -36,7 +36,12 @@ from vision_dedup.datasets import (CIFAR10_CLASSES,          # noqa: E402
                                    cifar10_class_counts,
                                    cifar10_record_to_gray,
                                    cifar10_record_to_rgb,
-                                   iter_cifar10_binary)
+                                   cifar100_class_counts,
+                                   cifar100_label_names,
+                                   cifar100_record_to_gray,
+                                   cifar100_record_to_rgb,
+                                   iter_cifar10_binary,
+                                   iter_cifar100_binary)
 from vision_dedup.verify import (color_embedding, embedding_distance,  # noqa: E402
                                  opponent_channels, pair_features,
                                  region_color_embedding_distance,
@@ -592,6 +597,86 @@ class TestCifar10BinaryReader(unittest.TestCase):
         self.assertEqual(counts["train"][4], 1)
         self.assertEqual(counts["test"][9], 1)
         self.assertEqual(sum(counts["train"]), 3)
+
+
+class TestCifar100BinaryReader(unittest.TestCase):
+    def _record(self, coarse, fine, r, g, b):
+        # On-disk order is coarse label first, fine label second.
+        return bytes([coarse, fine]) + bytes([r]) * 1024 \
+            + bytes([g]) * 1024 + bytes([b]) * 1024
+
+    def _write_dataset(self, root, train_records, test_records):
+        with open(os.path.join(root, "train.bin"), "wb") as fh:
+            fh.write(b"".join(train_records))
+        with open(os.path.join(root, "test.bin"), "wb") as fh:
+            fh.write(b"".join(test_records))
+
+    def test_record_to_gray_matches_cifar10_pixels(self):
+        record = self._record(7, 42, 100, 150, 200)
+        gray = cifar100_record_to_gray(record)
+        self.assertEqual((len(gray), len(gray[0])), (32, 32))
+        self.assertAlmostEqual(gray[0][0],
+                               0.299 * 100 + 0.587 * 150 + 0.114 * 200)
+        # Same pixels through the CIFAR-10 path (one label byte less).
+        self.assertEqual(gray, cifar10_record_to_gray(record[1:]))
+        r, g, b = cifar100_record_to_rgb(record)
+        self.assertEqual((r[0][0], g[0][0], b[0][0]), (100.0, 150.0, 200.0))
+
+    def test_record_wrong_size_rejected(self):
+        with self.assertRaises(ValueError):
+            cifar100_record_to_gray(b"\x00" * 3073)
+        with self.assertRaises(ValueError):
+            cifar100_record_to_rgb(b"\x00" * 3075)
+
+    def test_iter_fine_before_coarse_in_tuple(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_dataset(
+                root,
+                [self._record(3, 41, 10, 20, 30),
+                 self._record(3, 42, 40, 50, 60)],
+                [self._record(19, 99, 70, 80, 90)])
+            rows = list(iter_cifar100_binary(root))
+        self.assertEqual([(s, i, fine, coarse)
+                          for s, i, fine, coarse, _g, _r in rows],
+                         [("train", 0, 41, 3), ("train", 1, 42, 3),
+                          ("test", 0, 99, 19)])
+        self.assertEqual(len(rows[0][5]), 3072)
+        self.assertEqual(rows[0][5][0], 10)
+        self.assertEqual(rows[0][5][1024], 20)
+        self.assertEqual(rows[0][5][2048], 30)
+
+    def test_iter_rejects_truncated_and_missing(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_dataset(root, [self._record(1, 2, 0, 0, 0) + b"x"],
+                                [])
+            with self.assertRaises(ValueError):
+                list(iter_cifar100_binary(root))
+            with self.assertRaises(ValueError):
+                cifar100_class_counts(root)
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(FileNotFoundError):
+                list(iter_cifar100_binary(root))
+
+    def test_class_counts_and_label_names(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_dataset(
+                root,
+                [self._record(3, 41, 0, 0, 0), self._record(3, 41, 0, 0, 0),
+                 self._record(4, 42, 0, 0, 0)],
+                [self._record(19, 99, 0, 0, 0)])
+            with open(os.path.join(root, "fine_label_names.txt"), "w") as fh:
+                fh.write("\n".join(f"fine{i}" for i in range(100)) + "\n")
+            with open(os.path.join(root, "coarse_label_names.txt"), "w") as fh:
+                fh.write("\n".join(f"coarse{i}" for i in range(20)) + "\n")
+            counts = cifar100_class_counts(root)
+            fine_names, coarse_names = cifar100_label_names(root)
+        self.assertEqual(len(counts["train"]["fine"]), 100)
+        self.assertEqual(len(counts["train"]["coarse"]), 20)
+        self.assertEqual(counts["train"]["fine"][41], 2)
+        self.assertEqual(counts["train"]["coarse"][3], 2)
+        self.assertEqual(counts["test"]["fine"][99], 1)
+        self.assertEqual((len(fine_names), len(coarse_names)), (100, 20))
+        self.assertEqual(fine_names[41], "fine41")
 
 
 class TestTwoStage(unittest.TestCase):

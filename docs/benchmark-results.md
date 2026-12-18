@@ -471,3 +471,25 @@ Nhận xét: ba embedding trả lời ba câu hỏi khác nhau. Luma mù màu ho
 - **Đường cong học**: nhãn mẫu phân tầng 40/80/160/320, xếp phần còn lại (5 seed): học trung vị AP 0,693/0,692/0,689/0,694 so Borda 0,695/0,692/0,691/0,697 — không ngân sách nào học thắng đều trên proxy.
 - **Bền**: fold-weight luma 0,169–0,193 (global hẹp nhất 0,112–0,118); OOF AP 10 seed chia fold trung vị 0,694 khoảng 0,692–0,695; lật nhãn 5%/10% học lại, AP trên nhãn thật 0,698/0,698; in-sample chỉ hơn OOF 0,001–0,003.
 - Giới hạn: nhãn proxy cùng lớp — trọng số học trên verdict trùng thật có thể khác hẳn (opponent vượt trội ở bài toán crop trồng); CLI `review-rank --fuse` đo lại đúng các số này trên review.csv đã điền.
+
+## 18. CIFAR-100: proxy cùng nhãn sàn 1% (v0.23)
+
+`benchmarks/bench_cifar100.py` (~596 giây): toàn bộ 60.000 ảnh CIFAR-100 binary (reader mới `iter_cifar100_binary`, record 3.074 byte coarse-trước-fine-sau), aHash/dHash/pHash (41/42/708 µs/ảnh), trùng pixel SHA-1, sàn ngẫu nhiên đo 200.000 cặp (same-fine 0,0096, same-coarse 0,0499), cặp cross-split theo bán kính multi-index chính xác, histogram khoảng cách láng giềng gần nhất, MAD theo dải, và hàng đợi bẩn segment-first tập con 1.000×10.000 (stride 10/5 như v0.9) kèm opponent coeffs=4/size=16. Implied tỉ lệ trùng = (r−b)/(1−b) với b=0,01 fine / 0,05 coarse.
+
+| pHash ≤r | cặp | test chạm | same-fine | same-coarse | implied fine/coarse |
+|---|---|---|---|---|---|
+| 0 | 22 | 21 (0,21%) | 0,636 | 0,909 | 0,63/0,90 |
+| 2 | 57 | 54 (0,54%) | 0,860 | 0,965 | 0,86/0,96 |
+| 4 | 113 | 105 (1,05%) | 0,929 | 0,982 | 0,93/0,98 |
+| 6 | 240 | 198 (1,98%) | 0,950 | 0,979 | 0,95/0,98 |
+| 8 | 484 | 345 (3,45%) | 0,901 | 0,928 | 0,90/0,92 |
+| 10 | 1.253 | 786 (7,86%) | 0,682 | 0,721 | 0,68/0,71 |
+| 12 | 4.745 | 2.596 (25,96%) | 0,334 | 0,391 | 0,33/0,36 |
+
+Đọc kết quả:
+
+- **Trùng pixel tuyệt đối tồn tại**: 10 cặp cross-split, 14 nội bộ train, 2 nội bộ test — CIFAR-10 không có cặp nào (v0.7). Nội bộ pHash ≤8: train 1.129 cặp same-fine 0,880, test 40 cặp/0,850.
+- **pHash ≤8 là trùng thật**: same-fine 0,901 trên sàn 0,01 so same-label 0,895 trên sàn 0,10 của CIFAR-10; implied fine/coarse khớp 0,90/0,92; test chạm 3,45% sát 3,58% CIFAR-10. NN agreement fine theo khoảng cách tối thiểu: d=0: 0,619 (n=21), d=2: 1,000 (33), d=4: 1,000 (51), d=6: 0,968 (93), d=8: 0,803 (147), d=10: 0,381 (441), d=12: 0,103 (1.810), >12: 7.404 ảnh. Khoảng cách 0 kém tin hơn 2–4 (va chạm ảnh phẳng).
+- **Hàng đợi bẩn chủ yếu va chạm**: segment ≤8 tập con 741 cặp same-fine 0,189/coarse 0,271, implied 0,18/0,23 (CIFAR-10: 701 cặp 0,455, implied 0,39); cầu thang d=2/4/6/8: 1,000 (6) / 0,526 (19) / 0,236 (110) / 0,162 (606). Opponent c4/s16 AUC same-fine 0,681, segment 0,580; opponent ≤0,026: 8 cặp 1,000, ≤0,035: 14 cặp 1,000, ≤0,05: 18/0,944, ≤0,075: 32/0,750, ≤0,10: 44/0,636.
+- **aHash/dHash**: aHash ≤8 544.081 cặp chạm 51,37% test same-fine 0,073, implied fine 0,063 vs coarse 0,175 — va chạm thiên cùng siêu lớp, giả định đều theo lớp gãy; dHash ≤8 4.027 cặp chạm 4,96% same-fine 0,356. MAD trung vị ≤4: 13,4; 5–8: 21,6; 9–12: 54,5 (mẫu cap 4.000 cặp đầu theo thứ tự test); ngẫu nhiên 73,9.
+- Giới hạn: implied trùng là suy luận proxy; tỉ lệ trùng gốc hai dataset khác nhau; nhãn thật cần verdict tay.
