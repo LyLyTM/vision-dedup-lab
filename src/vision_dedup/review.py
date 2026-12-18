@@ -272,6 +272,8 @@ def export_review_queue(report, out_dir: str, *,
               encoding="utf-8") as fh:
         json.dump({"root": report.root, "method": report.method,
                    "threshold": report.threshold,
+                   "segment_ladder": getattr(
+                       report, "segment_ladder_name", "standard"),
                    "verify": {
                        "embedding_max": report.verify_embedding_max,
                        "nmad16_max": report.verify_nmad_max,

@@ -1,11 +1,11 @@
 """vision-dedup-lab: perceptual-hash near-duplicate & leakage scanner."""
 
 from .index import BKTree, MultiIndex, UnionFind
-from .hashes import (EXTENDED_SEGMENT_WINDOWS, HASHERS, SEGMENT_WINDOWS,
-                     crop_fraction, edge_mid_windows, format_hash,
-                     grid_windows, hamming, hash_image,
+from .hashes import (EXTENDED_SEGMENT_WINDOWS, HASHERS, SEGMENT_LADDERS,
+                     SEGMENT_WINDOWS, crop_fraction, edge_mid_windows,
+                     format_hash, grid_windows, hamming, hash_image,
                      hash_image_segments, load_rgb, segment_distance,
-                     segment_hashes)
+                     segment_hashes, segment_ladder)
 from .evidence import Evidence, WindowMatch, explain_images, explain_pair, window_name
 from .scan import ScanReport, scan
 from .review import build_review_queue, export_review_queue
@@ -48,10 +48,11 @@ from .verify import (VerificationFeatures, WindowSupport,
                      region_embedding, region_embedding_distance,
                      region_gradient_mad, window_support)
 
-__version__ = "0.26.0"
+__version__ = "0.28.0"
 __all__ = [
     "BKTree", "MultiIndex", "UnionFind", "HASHERS", "SEGMENT_WINDOWS",
-    "EXTENDED_SEGMENT_WINDOWS", "edge_mid_windows", "grid_windows",
+    "EXTENDED_SEGMENT_WINDOWS", "SEGMENT_LADDERS", "segment_ladder",
+    "edge_mid_windows", "grid_windows",
     "Evidence", "WindowMatch", "explain_images", "explain_pair",
     "window_name",
     "ScanReport", "build_review_queue", "export_review_queue",

@@ -397,14 +397,33 @@ SEGMENT_WINDOWS: Tuple[Tuple[float, float, float, float], ...] = tuple(
 # ladder -- see benchmarks/bench_offcenter_windows.py).  The
 # standard 35 stay
 # first, in order, so existing window indices keep their meaning.
-# It is opt-in via segment_hashes(windows=EXTENDED_SEGMENT_WINDOWS):
-# tuple length changes, so caches/indexes built on the standard
-# ladder are not silently reinterpreted.
+# It is opt-in via segment_hashes(windows=EXTENDED_SEGMENT_WINDOWS)
+# or scan(segment_ladder="extended") / CLI --segment-ladder extended
+# (v0.28): tuple length changes, so caches/indexes built on the
+# standard ladder are not silently reinterpreted -- the scan cache
+# records the ladder and recomputes on a switch.
 EXTENDED_SEGMENT_WINDOWS: Tuple[Tuple[float, float, float, float],
                                 ...] = tuple(_dedup_windows(
     list(SEGMENT_WINDOWS)
     + grid_windows(0.70, 4) + grid_windows(0.82, 3)
     + grid_windows(0.58, 4)))
+
+#: Named segment ladders selectable from scan/CLI (v0.28).
+SEGMENT_LADDERS = {
+    "standard": SEGMENT_WINDOWS,
+    "extended": EXTENDED_SEGMENT_WINDOWS,
+}
+
+
+def segment_ladder(name: str) -> Tuple[Tuple[float, float, float, float],
+                                       ...]:
+    """Return the window ladder named ``name`` ("standard"/"extended")."""
+    try:
+        return SEGMENT_LADDERS[name]
+    except KeyError:
+        raise ValueError(
+            f"unknown segment ladder {name!r}; "
+            f"choose from {sorted(SEGMENT_LADDERS)}") from None
 
 
 def crop_fraction(img: Matrix, x0: float, y0: float,

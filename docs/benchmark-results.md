@@ -553,4 +553,18 @@ Nhận xét: ba embedding trả lời ba câu hỏi khác nhau. Luma mù màu ho
 - Cặp mới ở ≤8 (khoảng cách chuẩn >8): 1.415 cặp, chạm 488 test (48,80%), cùng nhãn 0,315; cửa sổ thắng là cửa sổ lưới thêm vào ở 1.454/2.116 cặp mở rộng (1.415/1.415 cặp mới). Theo bậc khoảng cách mở rộng: =0: 4 cặp/1,000; =2: 14/1,000; =4: 32/0,688; =6: 198/0,495; =8: 1.868/0,336. Ngoại suy full 10k×50k ở ≤8: chuẩn ~35.050 cặp, mở rộng ~105.800 cặp.
 - Kiểm chứng hàng đợi mở rộng ≤8: opponent AUC 0,607, nMAD16 AUC 0,617 (chuẩn: 0,631/0,636; cặp mới riêng: 0,591/0,602). Opponent ≤0,026: 11 cặp/1,000; ≤0,035: 14/1,000; ≤0,075: 29/0,966 (chuẩn ≤0,075: 22/1,000). Cặp mới riêng: ≤0,026: 0 cặp; ≤0,035: 1/1,000; ≤0,075: 7/0,857. nMAD16 ≤15: mở rộng 192/0,573, chuẩn 79/0,696, cặp mới 113/0,487.
 - Đọc kết quả: thang mở rộng gấp 3 hàng đợi trần và chạm 56,80% test, nhưng tầng opponent cắt lũ mới gần như trọn vẹn — giá trị của thang là recall sinh ứng viên crop lệch tâm (v0.26: 0,255→0,988), không phải thêm cặp sạch vào hàng đợi duyệt tay. Vận hành đúng: segment mở rộng ≤8 → opponent ≤0,075 (hoặc ≤0,035 khi cần độ chính xác tuyệt đối theo proxy). Chi phí tìm kiếm 804 giây so 152 giây v0.9 cùng tập con.
-- Giới hạn: proxy cùng nhãn; một dataset; chưa đo thang mở rộng trên Tiny ImageNet; `scan`/CLI/cache chưa nối thang mở rộng.
+- Giới hạn: proxy cùng nhãn; một dataset; chưa đo thang mở rộng trên Tiny ImageNet; `scan`/CLI/cache nối ở v0.28 (mục 22).
+
+## 22. Thang mở rộng đầu-cuối qua scan/CLI/cache (v0.28)
+
+`benchmarks/bench_extended_scan.py` (~34 giây): dataset tổng hợp ghi đĩa (40 train + 20 test crop lệch tâm 0,70 vị trí lưới + sáng/nhiễu + 20 test không liên quan, 100×100 PGM), quét segment ≤8 thật gồm băm, cache, kiểm chứng opponent c4/s16 ≤0,075, evidence, báo cáo rò rỉ.
+
+| quét | cặp | rò rỉ | recall trồng | cặp giả | giây |
+|---|---|---|---|---|---|
+| chuẩn 35 trần | 44 | 23 | 0,700 | 30 | 2,7 |
+| mở rộng 76 trần | 223 | 118 | 1,000 | 203 | 5,9 |
+| chuẩn + opponent | 11 | 11 | 0,550 | 0 | 3,1 |
+| mở rộng + opponent | 26 | 20 | 0,950 | 7 | 7,0 |
+
+- Evidence 167/223 cặp mở rộng trần gọi tên cửa sổ lưới (`grid70@x,y`); cache mở rộng lạnh 0/80 hit/miss → ấm 80/0, đổi thang cùng file 0/80 (tính lại), cache v2 cũ vẫn phục vụ thang chuẩn.
+- Đọc kết quả: nối thang vào công cụ không đổi kết luận vận hành v0.27 — mở rộng chỉ sau kiểm chứng opponent. Ảnh tổng hợp mịn va chạm mạnh hơn ảnh thật (cặp giả trần gấp 6,8 so hàng đợi CIFAR-10 gấp 3,0 ở mục 21) nên tỉ lệ tuyệt đối không chuyển thẳng; PGM xám làm opponent suy biến luma ở benchmark này.

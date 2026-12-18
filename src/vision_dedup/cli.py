@@ -7,7 +7,8 @@ import sys
 
 from .evidence import explain_pair
 from .hashes import (format_hash, hamming, hash_image,
-                     hash_image_segments, segment_distance)
+                     hash_image_segments, segment_distance,
+                     segment_ladder)
 from .cleanup import (build_cleanup_plan, cleanup_to_markdown,
                       export_cleanup_plan, percolation_cliff,
                       sweep_cleanup_plans_by_threshold)
@@ -33,6 +34,15 @@ def main(argv: list[str] | None = None) -> int:
                         choices=["ahash", "dhash", "phash", "segment"],
                         default="phash",
                         help="segment = hash theo cửa sổ, chống crop/reframe")
+    p_scan.add_argument("--segment-ladder",
+                        choices=["standard", "extended"],
+                        default="standard",
+                        help="thang cửa sổ segment: standard 35 cửa sổ "
+                             "(mặc định) hoặc extended 76 cửa sổ lưới "
+                             "vị trí bắt crop lệch tâm (v0.26 recall "
+                             "0,255→0,988) — hàng đợi ứng viên chưa "
+                             "kiểm chứng gấp ~3 (v0.27) nên dùng kèm "
+                             "--verify-opponent-embedding")
     p_scan.add_argument("--threshold", type=int, default=None,
                         help="ngưỡng Hamming tối đa để coi là gần trùng "
                              "(mặc định 10; segment: 8)")
@@ -102,6 +112,15 @@ def main(argv: list[str] | None = None) -> int:
     p_hash.add_argument("--method",
                         choices=["ahash", "dhash", "phash", "segment"],
                         default="phash")
+    p_hash.add_argument("--segment-ladder",
+                        choices=["standard", "extended"],
+                        default="standard",
+                        help="thang cửa sổ segment: standard 35 cửa sổ "
+                             "(mặc định) hoặc extended 76 cửa sổ lưới "
+                             "vị trí bắt crop lệch tâm (v0.26 recall "
+                             "0,255→0,988) — hàng đợi ứng viên chưa "
+                             "kiểm chứng gấp ~3 (v0.27) nên dùng kèm "
+                             "--verify-opponent-embedding")
 
     p_explain = sub.add_parser(
         "explain", help="giải thích vì sao hai ảnh khớp (evidence trail)")
@@ -111,6 +130,15 @@ def main(argv: list[str] | None = None) -> int:
                            help="ngưỡng Hamming cửa sổ (mặc định 8)")
     p_explain.add_argument("--format", choices=["text", "json"],
                            default="text")
+    p_explain.add_argument("--segment-ladder",
+                        choices=["standard", "extended"],
+                        default="standard",
+                        help="thang cửa sổ segment: standard 35 cửa sổ "
+                             "(mặc định) hoặc extended 76 cửa sổ lưới "
+                             "vị trí bắt crop lệch tâm (v0.26 recall "
+                             "0,255→0,988) — hàng đợi ứng viên chưa "
+                             "kiểm chứng gấp ~3 (v0.27) nên dùng kèm "
+                             "--verify-opponent-embedding")
 
     p_cal = sub.add_parser(
         "review-calibrate",
@@ -330,9 +358,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "explain":
         if not 0 <= args.threshold <= 64:
             parser.error("--threshold phải nằm trong 0..64")
-        evidence = explain_pair(hash_image_segments(args.image_a),
-                                hash_image_segments(args.image_b),
-                                threshold=args.threshold)
+        windows = segment_ladder(args.segment_ladder)
+        evidence = explain_pair(
+            hash_image_segments(args.image_a, windows=windows),
+            hash_image_segments(args.image_b, windows=windows),
+            threshold=args.threshold, windows=windows)
         if args.format == "json":
             print(json.dumps(evidence.to_dict(),
                              ensure_ascii=False, indent=2))
@@ -346,10 +376,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if evidence.is_match else 1
 
     if args.command == "hash":
+        if args.segment_ladder != "standard" \
+                and args.method != "segment":
+            parser.error("--segment-ladder extended chỉ dùng với "
+                         "--method segment")
         if args.method == "segment":
             seg_values = []
             for path in args.images:
-                segs = hash_image_segments(path)
+                segs = hash_image_segments(
+                    path, windows=segment_ladder(args.segment_ladder))
                 seg_values.append(segs)
                 print(" ".join(format_hash(h) for h in segs) + f"  {path}")
             if len(seg_values) == 2:
@@ -370,6 +405,9 @@ def main(argv: list[str] | None = None) -> int:
         threshold = 8 if args.method == "segment" else 10
     if not 0 <= threshold <= 64:
         parser.error("--threshold phải nằm trong 0..64")
+    if args.segment_ladder != "standard" and args.method != "segment":
+        parser.error("--segment-ladder extended chỉ dùng với "
+                     "--method segment")
     if (args.verify_embedding is not None or args.verify_nmad is not None
             or args.verify_color_embedding is not None
             or args.verify_opponent_embedding is not None) \
@@ -403,7 +441,8 @@ def main(argv: list[str] | None = None) -> int:
                   verify_opponent_embedding_max=
                   args.verify_opponent_embedding,
                   verify_coeffs=args.verify_coeffs,
-                  verify_size=args.verify_size)
+                  verify_size=args.verify_size,
+                  segment_ladder_name=args.segment_ladder)
     if args.review_dir:
         items = export_review_queue(
             report, args.review_dir,

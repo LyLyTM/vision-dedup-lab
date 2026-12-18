@@ -1,4 +1,6 @@
+import contextlib
 import csv
+import io
 import json
 import struct
 import os
@@ -15,11 +17,13 @@ from synth import (CROP_TRANSFORMS, TRANSFORMS, brightness,  # noqa: E402
 from vision_dedup.index import BKTree, MultiIndex, UnionFind            # noqa: E402
 from vision_dedup.cli import main as cli_main                # noqa: E402
 from vision_dedup.hashes import (EXTENDED_SEGMENT_WINDOWS,  # noqa: E402
-                                 HASHERS, SEGMENT_WINDOWS,
+                                 HASHERS, SEGMENT_LADDERS,
+                                 SEGMENT_WINDOWS,
                                  crop_fraction, edge_mid_windows,
                                  grid_windows, hamming, hash_image,
                                  load_grayscale, load_rgb, phash,
-                                 segment_distance, segment_hashes)
+                                 segment_distance, segment_hashes,
+                                 segment_ladder)
 from vision_dedup.evidence import (compose_rect, explain_images,  # noqa: E402
                                    explain_pair, window_name)
 from vision_dedup.scan import scan                           # noqa: E402
@@ -2644,6 +2648,166 @@ class TestExtendedVerification(unittest.TestCase):
                         1e-9)
         with self.assertRaises(ValueError):
             region_mad(img, 2, img, 2, windows=ladder)
+
+
+class TestExtendedScanLadder(unittest.TestCase):
+    """v0.28: extended ladder through scan/CLI/cache/evidence."""
+
+    def _dataset(self, root):
+        os.makedirs(os.path.join(root, "train"))
+        os.makedirs(os.path.join(root, "test"))
+        img = make_image(4242, size=100)
+        write_pgm(img, os.path.join(root, "train", "a.pgm"))
+        crop = noise(brightness(crop_frac(img, 0.1, 0.2, 0.8, 0.9),
+                                12), 4, seed=7)
+        write_pgm(crop, os.path.join(root, "test", "crop.pgm"))
+        write_pgm(make_image(9999, size=100),
+                  os.path.join(root, "test", "other.pgm"))
+        return img, crop
+
+    def test_ladder_registry_and_window_names(self):
+        self.assertIs(segment_ladder("standard"), SEGMENT_WINDOWS)
+        self.assertIs(segment_ladder("extended"),
+                      EXTENDED_SEGMENT_WINDOWS)
+        self.assertEqual(set(SEGMENT_LADDERS),
+                         {"standard", "extended"})
+        with self.assertRaises(ValueError):
+            segment_ladder("huge")
+        # Standard names unchanged; grid windows named by position,
+        # not mislabelled centre/corner.
+        self.assertEqual(window_name(0), "full")
+        self.assertEqual(window_name(1), "center88")
+        idx = EXTENDED_SEGMENT_WINDOWS.index(
+            min(EXTENDED_SEGMENT_WINDOWS[35:],
+                key=lambda w: abs(w[0] - 0.1) + abs(w[1] - 0.2)
+                + abs(w[2] - 0.8) + abs(w[3] - 0.9)))
+        self.assertEqual(window_name(idx, EXTENDED_SEGMENT_WINDOWS),
+                         "grid70@0.10,0.20")
+
+    def test_explain_pair_extended_ladder(self):
+        img = make_image(4242, size=100)
+        crop = crop_frac(img, 0.1, 0.2, 0.8, 0.9)
+        ev = explain_images(img, crop,
+                            windows=EXTENDED_SEGMENT_WINDOWS)
+        self.assertTrue(ev.is_match)
+        self.assertEqual(ev.relation, "b_is_crop_of_a")
+        rect = ev.estimated_crop_rect
+        for got, want in zip(rect, (0.1, 0.2, 0.8, 0.9)):
+            self.assertAlmostEqual(got, want, delta=0.03)
+        self.assertIn("grid70@0.10,0.20", ev.summary())
+        # 76 hashes against the standard ladder fail loudly.
+        with self.assertRaises(ValueError):
+            explain_pair(segment_hashes(img,
+                                        windows=EXTENDED_SEGMENT_WINDOWS),
+                         segment_hashes(crop,
+                                        windows=EXTENDED_SEGMENT_WINDOWS))
+
+    def test_scan_extended_finds_offcentre_leakage(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            report = scan(root, method="segment", threshold=8,
+                          segment_ladder_name="extended",
+                          verify_opponent_embedding_max=0.075,
+                          verify_coeffs=4, verify_size=16)
+            self.assertTrue(all(len(r.segment_hashes) == 76
+                                for r in report.records))
+            leakage = {frozenset((a, b)) for a, b, _ in report.leakage}
+            self.assertIn(frozenset(("train/a.pgm", "test/crop.pgm")),
+                          leakage)
+            d = report.to_dict()
+            self.assertEqual(d["segment_ladder"], "extended")
+            self.assertEqual(d["segment_windows"], 76)
+            self.assertIn("extended", report.to_markdown())
+            entry = report.verification[
+                next(k for k in report.verification
+                     if set(k) == {"train/a.pgm", "test/crop.pgm"})]
+            self.assertIn("grid70@0.10,0.20",
+                          (entry["window_a"], entry["window_b"]))
+
+    def test_cache_records_ladder_and_v2_still_serves_standard(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            cache = os.path.join(root, "cache.json")
+            cold = scan(root, method="segment", threshold=8,
+                        segment_ladder_name="extended",
+                        cache_path=cache)
+            self.assertEqual((cold.cache_hits, cold.cache_misses),
+                             (0, 3))
+            warm = scan(root, method="segment", threshold=8,
+                        segment_ladder_name="extended",
+                        cache_path=cache)
+            self.assertEqual((warm.cache_hits, warm.cache_misses),
+                             (3, 0))
+            # Same file, other ladder: recompute, never reuse.
+            switched = scan(root, method="segment", threshold=8,
+                            cache_path=cache)
+            self.assertEqual((switched.cache_hits,
+                              switched.cache_misses), (0, 3))
+            with open(cache, encoding="utf-8") as fh:
+                meta = json.load(fh)
+            self.assertEqual((meta["version"], meta["ladder"]),
+                             (3, "standard"))
+            # A pre-v0.28 v2 cache (no ladder field) still serves
+            # the standard ladder it was written for.
+            meta["version"] = 2
+            del meta["ladder"]
+            with open(cache, "w", encoding="utf-8") as fh:
+                json.dump(meta, fh)
+            legacy = scan(root, method="segment", threshold=8,
+                          cache_path=cache)
+            self.assertEqual((legacy.cache_hits, legacy.cache_misses),
+                             (3, 0))
+            legacy_ext = scan(root, method="segment", threshold=8,
+                              segment_ladder_name="extended",
+                              cache_path=cache)
+            self.assertEqual(legacy_ext.cache_hits, 0)
+
+    def test_scan_ladder_validation(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            with self.assertRaises(ValueError):
+                scan(root, method="phash",
+                     segment_ladder_name="extended")
+            with self.assertRaises(ValueError):
+                scan(root, method="segment",
+                     segment_ladder_name="huge")
+
+    def test_cli_segment_ladder(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli_main(["scan", root, "--method", "segment",
+                               "--segment-ladder", "extended",
+                               "--verify-opponent-embedding", "0.075",
+                               "--verify-coeffs", "4",
+                               "--verify-size", "16",
+                               "--format", "json"])
+            self.assertEqual(rc, 0)
+            d = json.loads(out.getvalue())
+            self.assertEqual(d["segment_ladder"], "extended")
+            self.assertTrue(d["leakage_pairs"])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli_main(["hash", "--method", "segment",
+                               "--segment-ladder", "extended",
+                               os.path.join(root, "train", "a.pgm"),
+                               os.path.join(root, "test", "crop.pgm")])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(out.getvalue().splitlines()[0]
+                                 .split()) - 1, 76)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli_main(["explain",
+                               "--segment-ladder", "extended",
+                               os.path.join(root, "train", "a.pgm"),
+                               os.path.join(root, "test", "crop.pgm")])
+            self.assertEqual(rc, 0)
+            self.assertIn("grid70@0.10,0.20", out.getvalue())
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    cli_main(["scan", root, "--method", "phash",
+                              "--segment-ladder", "extended"])
 
 
 if __name__ == "__main__":

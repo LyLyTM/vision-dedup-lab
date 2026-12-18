@@ -71,9 +71,16 @@ def _clip(rect: Rect) -> Rect:
     return tuple(min(1.0, max(0.0, v)) for v in rect)  # type: ignore
 
 
-def window_name(index: int) -> str:
-    """Human-readable name of ladder window ``index`` from its geometry."""
-    x0, y0, x1, y1 = SEGMENT_WINDOWS[index]
+def window_name(index: int, windows=SEGMENT_WINDOWS) -> str:
+    """Human-readable name of ladder window ``index`` from its geometry.
+
+    ``windows`` is the ladder the index belongs to (v0.28: pass
+    ``EXTENDED_SEGMENT_WINDOWS`` for extended-ladder indices).
+    Off-centre grid windows are named by scale and top-left corner,
+    e.g. ``grid70@0.10,0.20`` -- calling them centre/corner would
+    claim a position they do not have.
+    """
+    x0, y0, x1, y1 = windows[index]
     w, h = x1 - x0, y1 - y0
     pct = round(100 * max(w, h)) if (w == 1.0 or h == 1.0) else round(100 * w)
     if (x0, y0, x1, y1) == (0.0, 0.0, 1.0, 1.0):
@@ -86,12 +93,17 @@ def window_name(index: int) -> str:
         where = ("left" if x0 == 0.0 else
                  "right" if x1 == 1.0 else "v-center")
         return f"band-{where}{round(100 * w)}"
-    if x0 > 0.0 and y0 > 0.0 and x1 < 1.0 and y1 < 1.0:
+    eps = 1e-9
+    if (abs(x0 - (1.0 - w) / 2.0) < eps
+            and abs(y0 - (1.0 - h) / 2.0) < eps):
         return f"center{pct}"
     corner = ("top-left" if (x0, y0) == (0.0, 0.0) else
               "top-right" if (x1, y0) == (1.0, 0.0) else
-              "bottom-left" if (x0, y1) == (0.0, 1.0) else "bottom-right")
-    return f"corner-{corner}{pct}"
+              "bottom-left" if (x0, y1) == (0.0, 1.0) else
+              "bottom-right" if (x1, y1) == (1.0, 1.0) else None)
+    if corner is not None:
+        return f"corner-{corner}{pct}"
+    return f"grid{pct}@{x0:.2f},{y0:.2f}"
 
 
 @dataclass
@@ -99,19 +111,23 @@ class WindowMatch:
     index_a: int
     index_b: int
     distance: int
+    # Ladder the indices belong to (v0.28); excluded from eq/repr so
+    # matches compare by indices + distance as before.
+    windows: tuple = field(default=SEGMENT_WINDOWS, repr=False,
+                           compare=False)
 
     @property
     def rect_a(self) -> Rect:
-        return SEGMENT_WINDOWS[self.index_a]
+        return self.windows[self.index_a]
 
     @property
     def rect_b(self) -> Rect:
-        return SEGMENT_WINDOWS[self.index_b]
+        return self.windows[self.index_b]
 
     def to_dict(self) -> dict:
         return {
-            "window_a": window_name(self.index_a),
-            "window_b": window_name(self.index_b),
+            "window_a": window_name(self.index_a, self.windows),
+            "window_b": window_name(self.index_b, self.windows),
             "rect_a": [round(v, 4) for v in self.rect_a],
             "rect_b": [round(v, 4) for v in self.rect_b],
             "distance": self.distance,
@@ -161,7 +177,8 @@ class Evidence:
         """One-line Vietnamese explanation for reports."""
         b = self.explanation
         head = (f"khoảng cách cửa sổ {b.distance} "
-                f"({window_name(b.index_a)} ↔ {window_name(b.index_b)}), "
+                f"({window_name(b.index_a, b.windows)} ↔ "
+                f"{window_name(b.index_b, b.windows)}), "
                 f"toàn cục {self.global_distance}")
         if self.best.distance < b.distance:
             head += f", cặp min thô {self.distance}"
@@ -204,7 +221,8 @@ class Evidence:
 
 
 def explain_pair(hashes_a: Sequence[int], hashes_b: Sequence[int],
-                 threshold: int = 8, top_k: int = 3) -> Evidence:
+                 threshold: int = 8, top_k: int = 3,
+                 windows=SEGMENT_WINDOWS) -> Evidence:
     """Explain a segment-hash pair as an evidence trail.
 
     ``relation`` is one of:
@@ -234,21 +252,22 @@ def explain_pair(hashes_a: Sequence[int], hashes_b: Sequence[int],
     than its penalty. ``distance``/``best`` still report the raw
     minimum, and the trail lists raw top-k pairs.
     """
-    n = len(SEGMENT_WINDOWS)
+    n = len(windows)
     if len(hashes_a) != n or len(hashes_b) != n:
         raise ValueError(
-            f"expected {n} segment hashes per image, got "
-            f"{len(hashes_a)} and {len(hashes_b)}")
+            f"expected {n} segment hashes per image for this ladder, "
+            f"got {len(hashes_a)} and {len(hashes_b)}")
     if top_k < 1:
         raise ValueError("top_k must be >= 1")
     scored = []
     for i, ha in enumerate(hashes_a):
-        area_a = _area(SEGMENT_WINDOWS[i])
+        area_a = _area(windows[i])
         for j, hb in enumerate(hashes_b):
             scored.append((hamming(ha, hb),
-                           -min(area_a, _area(SEGMENT_WINDOWS[j])), i, j))
+                           -min(area_a, _area(windows[j])), i, j))
     scored.sort()
-    matches = [WindowMatch(i, j, d) for d, _neg_area, i, j in scored]
+    matches = [WindowMatch(i, j, d, windows)
+               for d, _neg_area, i, j in scored]
     best = matches[0]
     runner_up = matches[1].distance if len(matches) > 1 else None
 
@@ -302,7 +321,9 @@ def explain_pair(hashes_a: Sequence[int], hashes_b: Sequence[int],
 
 
 def explain_images(img_a, img_b, threshold: int = 8,
-                   top_k: int = 3) -> Evidence:
+                   top_k: int = 3, windows=SEGMENT_WINDOWS) -> Evidence:
     """Convenience wrapper: hash two grayscale matrices and explain."""
-    return explain_pair(segment_hashes(img_a), segment_hashes(img_b),
-                        threshold=threshold, top_k=top_k)
+    return explain_pair(segment_hashes(img_a, windows=windows),
+                        segment_hashes(img_b, windows=windows),
+                        threshold=threshold, top_k=top_k,
+                        windows=windows)

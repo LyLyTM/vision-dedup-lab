@@ -14,8 +14,9 @@ from typing import Dict, List, Optional, Tuple
 
 from .evidence import explain_pair, window_name
 from .index import MultiIndex, UnionFind
-from .hashes import (SEGMENT_WINDOWS, format_hash, hamming, hash_image,
-                     hash_image_segments, load_grayscale, load_rgb)
+from .hashes import (format_hash, hamming, hash_image,
+                     hash_image_segments, load_grayscale, load_rgb,
+                     segment_ladder)
 from .twostage import region_mad
 from .verify import (region_opponent_embedding_distance,
                      region_color_embedding_distance,
@@ -58,9 +59,15 @@ class ScanReport:
     verify_opponent_embedding_max: Optional[float] = None  # v0.12
     verify_coeffs: int = 8  # v0.13 DCT block size for embedding checks
     verify_size: int = 32  # v0.14 window resize size for embedding checks
+    segment_ladder_name: str = "standard"  # v0.28 standard|extended
     candidates_before_verify: int = 0
     rejected_pairs: List[Tuple[str, str, int]] = field(default_factory=list)
     verification: Dict[Tuple[str, str], dict] = field(default_factory=dict)
+
+    @property
+    def windows(self):
+        """Window ladder this scan hashed with (segment mode)."""
+        return segment_ladder(self.segment_ladder_name)
 
     @property
     def verification_enabled(self) -> bool:
@@ -77,7 +84,8 @@ class ScanReport:
                 or not rb.segment_hashes:
             return None
         return explain_pair(ra.segment_hashes, rb.segment_hashes,
-                            threshold=self.threshold).to_dict()
+                            threshold=self.threshold,
+                            windows=self.windows).to_dict()
 
     def to_dict(self) -> dict:
         split_of = {r.path: r.split for r in self.records}
@@ -85,6 +93,10 @@ class ScanReport:
             "root": self.root,
             "method": self.method,
             "threshold": self.threshold,
+            "segment_ladder": (self.segment_ladder_name
+                               if self.method == "segment" else None),
+            "segment_windows": (len(self.windows)
+                                if self.method == "segment" else None),
             "image_count": len(self.records),
             "splits": {s: sum(1 for r in self.records if r.split == s)
                        for s in sorted({r.split for r in self.records if r.split})},
@@ -138,7 +150,10 @@ class ScanReport:
             "# Báo cáo quét trùng lặp ảnh / Image dedup report",
             "",
             f"- Thư mục / root: `{self.root}`",
-            f"- Phương pháp / method: `{self.method}`, ngưỡng Hamming ≤ {self.threshold}",
+            f"- Phương pháp / method: `{self.method}`, ngưỡng Hamming ≤ {self.threshold}"
+            + (f", thang cửa sổ / segment ladder: "
+               f"`{self.segment_ladder_name}` ({len(self.windows)} cửa sổ)"
+               if self.method == "segment" else ""),
             f"- Số ảnh / images: {d['image_count']}",
             f"- Split: {d['splits'] or 'không nhận diện được'}",
             f"- Cặp gần trùng / near-duplicate pairs: {len(self.pairs)}",
@@ -223,10 +238,14 @@ def collect_images(root: str) -> List[str]:
 
 # v2: segment ladder grew 17 -> 35 windows (edge strips, v0.4);
 # older caches are ignored and recomputed, never silently reused.
-CACHE_VERSION = 2
+# v3 (v0.28): the cache records the segment ladder; a v2 cache is
+# still readable for the standard ladder (its only ladder), an
+# extended scan never reuses standard hashes or vice versa.
+CACHE_VERSION = 3
 
 
-def _load_cache(cache_path: Optional[str], method: str) -> dict:
+def _load_cache(cache_path: Optional[str], method: str,
+                ladder: str = "standard") -> dict:
     """Read the incremental hash cache; anything unusable -> empty.
 
     A cache is an optimization, never a source of truth: a missing,
@@ -239,21 +258,25 @@ def _load_cache(cache_path: Optional[str], method: str) -> dict:
             data = json.load(fh)
     except (OSError, ValueError):
         return {}
-    if (not isinstance(data, dict) or data.get("version") != CACHE_VERSION
+    if (not isinstance(data, dict)
+            or data.get("version") not in (2, CACHE_VERSION)
             or data.get("method") != method
+            or data.get("ladder", "standard") != ladder
             or not isinstance(data.get("entries"), dict)):
         return {}
     return data["entries"]
 
 
-def _save_cache(cache_path: str, method: str, entries: dict) -> None:
+def _save_cache(cache_path: str, method: str, entries: dict,
+                ladder: str = "standard") -> None:
     """Write the cache atomically (tmp file + rename in same folder)."""
     parent = os.path.dirname(os.path.abspath(cache_path))
     os.makedirs(parent, exist_ok=True)
     tmp = cache_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump({"version": CACHE_VERSION, "method": method,
-                   "entries": entries}, fh, ensure_ascii=False,
+                   "ladder": ladder, "entries": entries}, fh,
+                  ensure_ascii=False,
                    indent=1, sort_keys=True)
         fh.write("\n")
     os.replace(tmp, cache_path)
@@ -300,8 +323,8 @@ def _verify_candidates(report: ScanReport,
                 d = hamming(ha, hb)
                 if best is None or d < best:
                     best, win_a, win_b = d, i, j
-        entry = {"window_a": window_name(win_a),
-                 "window_b": window_name(win_b),
+        entry = {"window_a": window_name(win_a, report.windows),
+                 "window_b": window_name(win_b, report.windows),
                  "embedding_distance": None, "nmad16": None,
                  "color_embedding_distance": None,
                  "opponent_embedding_distance": None,
@@ -315,9 +338,10 @@ def _verify_candidates(report: ScanReport,
             continue
         emb = region_embedding_distance(img_a, win_a, img_b, win_b,
                                         coeffs=report.verify_coeffs,
-                                        size=report.verify_size)
+                                        size=report.verify_size,
+                                        windows=report.windows)
         nmad = region_mad(img_a, win_a, img_b, win_b, size=16,
-                          normalize=True)
+                          normalize=True, windows=report.windows)
         entry["embedding_distance"] = round(emb, 6)
         entry["nmad16"] = round(nmad, 4)
         ok = True
@@ -339,7 +363,8 @@ def _verify_candidates(report: ScanReport,
                     colour = region_color_embedding_distance(
                         rgb_a, win_a, rgb_b, win_b,
                         coeffs=report.verify_coeffs,
-                        size=report.verify_size)
+                        size=report.verify_size,
+                        windows=report.windows)
                     entry["color_embedding_distance"] = round(colour, 6)
                     if colour > report.verify_color_embedding_max:
                         ok = False
@@ -347,7 +372,8 @@ def _verify_candidates(report: ScanReport,
                     opponent = region_opponent_embedding_distance(
                         rgb_a, win_a, rgb_b, win_b,
                         coeffs=report.verify_coeffs,
-                        size=report.verify_size)
+                        size=report.verify_size,
+                        windows=report.windows)
                     entry["opponent_embedding_distance"] = \
                         round(opponent, 6)
                     if opponent > report.verify_opponent_embedding_max:
@@ -369,6 +395,7 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
          verify_opponent_embedding_max: Optional[float] = None,
          verify_coeffs: int = 8,
          verify_size: int = 32,
+         segment_ladder_name: str = "standard",
          ) -> ScanReport:
     """Scan `root` for near-duplicates.
 
@@ -414,7 +441,17 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
     benchmarks/bench_coeffs_cifar10.py): coeffs=4 at size=16 matches
     coeffs=8 at size=32 separation at ~1/3 the embedding cost, with
     its own thresholds; defaults stay 8/32 so existing thresholds
-    keep their meaning.
+    keep their meaning. v0.28 adds ``segment_ladder_name``:
+    "standard" (35 windows, default) or "extended" (76 windows,
+    position grids that catch off-centre crops -- v0.26 recall@8
+    0.255 -> 0.988 on CIFAR-10). Measured warning (v0.27): the
+    extended ladder triples the unverified candidate queue
+    (701 -> 2,116 pairs on the CIFAR-10 subset, same-label
+    0.455 -> 0.362), so use it behind a verification filter
+    (opponent <= 0.075 kept 29 pairs at same-label 0.966), never
+    as a bare review queue. The cache records the ladder and
+    recomputes on a switch; evidence/window names follow the
+    ladder (grid windows named ``grid70@0.10,0.20``).
     """
     if not isinstance(verify_coeffs, int) \
             or isinstance(verify_coeffs, bool) \
@@ -427,6 +464,10 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
             "verify_size must be an int in [verify_coeffs, 64]")
     if method not in ("ahash", "dhash", "phash", "segment"):
         raise ValueError(f"unknown method {method!r}")
+    windows = segment_ladder(segment_ladder_name)  # validates name
+    if segment_ladder_name != "standard" and method != "segment":
+        raise ValueError(
+            "segment_ladder_name='extended' needs method='segment'")
     if (verify_embedding_max is not None or verify_nmad_max is not None
             or verify_color_embedding_max is not None
             or verify_opponent_embedding_max is not None):
@@ -456,8 +497,9 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
                         verify_opponent_embedding_max=
                         verify_opponent_embedding_max,
                         verify_coeffs=verify_coeffs,
-                        verify_size=verify_size)
-    old_entries = _load_cache(cache_path, method)
+                        verify_size=verify_size,
+                        segment_ladder_name=segment_ladder_name)
+    old_entries = _load_cache(cache_path, method, segment_ladder_name)
     new_entries: dict = {}
     tree = MultiIndex()
     uf = UnionFind()
@@ -479,11 +521,12 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
                     hashes = tuple(int(h, 16) for h in cached["hashes"])
                 except (TypeError, ValueError):
                     hashes = None
-            expected = len(SEGMENT_WINDOWS) if method == "segment" else 1
+            expected = len(windows) if method == "segment" else 1
             if hashes is not None and len(hashes) == expected:
                 report.cache_hits += 1
             else:
-                hashes = (hash_image_segments(full) if method == "segment"
+                hashes = (hash_image_segments(full, windows=windows)
+                          if method == "segment"
                           else (hash_image(full, method),))
                 report.cache_misses += 1
             if cache_path:
@@ -529,5 +572,6 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
     report.leakage.sort(key=lambda p: (p[2], p[0], p[1]))
     report.clusters = sorted(uf.groups(), key=lambda g: (-len(g), g))
     if cache_path:
-        _save_cache(cache_path, method, new_entries)
+        _save_cache(cache_path, method, new_entries,
+                    segment_ladder_name)
     return report
