@@ -90,6 +90,7 @@ def _normalise_row(row: dict, where: str) -> dict:
         "status": (str(row["status"]).strip().lower()
                    if row.get("status") else None),
         "cross_split": _bool(row.get("cross_split")),
+        "split_a": row.get("split_a"), "split_b": row.get("split_b"),
         "leakage": _bool(row.get("leakage")),
         "notes": row.get("notes") or "",
     }

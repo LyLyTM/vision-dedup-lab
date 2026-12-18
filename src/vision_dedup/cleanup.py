@@ -1,0 +1,238 @@
+"""Turn review verdicts into a dataset cleanup plan (v0.17).
+
+v0.15 exports a review queue, v0.16 calibrates thresholds from the
+filled-in verdicts; this module answers the operational question:
+*which files do I actually remove?*
+
+Policy, deliberately conservative -- a plan is exported, nothing is
+ever deleted by this tool:
+
+* Only pairs a human labelled ``duplicate`` create removal edges by
+  default.  ``include_kept=True`` additionally trusts unlabelled
+  pairs the automatic filter kept, and those removals are marked
+  ``unconfirmed`` so they can be audited separately.
+* Duplicate edges form connected components (transitivity: A~B and
+  B~C put A, B, C in one cluster even if A~C was never reviewed).
+  Each component keeps exactly one representative and proposes
+  removing the rest.
+* The representative prefers the split you want to protect
+  (``keep_split``, default ``train`` -- leakage is fixed by removing
+  the val/test copy, not the training one), then higher duplicate
+  degree, then lexicographic path, so the plan is deterministic.
+* A ``not_duplicate`` verdict *inside* a duplicate component is a
+  transitivity conflict: the labels cannot all be right, so the
+  whole component is demoted to ``review`` and nothing in it is
+  proposed for removal.
+* ``unsure`` and unlabelled kept pairs that touch no duplicate
+  component are listed as ``review`` pairs, never removals.
+
+Export writes ``cleanup.csv`` (one row per file action),
+``cleanup.json`` (full plan with evidence edges) and ``remove.txt``
+(one path per line, confirmed removals only unless
+``include_unconfirmed``) for tools like ``xargs rm`` / dataset
+scripts -- after a human reads the plan.
+"""
+from __future__ import annotations
+
+import csv
+import json
+import os
+from typing import Dict, List, Optional
+
+_SPLITS = ("train", "val", "valid", "validation", "test")
+
+
+def _infer_split(path: str, given: Optional[str]) -> Optional[str]:
+    if given:
+        return str(given).strip().lower() or None
+    first = str(path).replace(os.sep, "/").split("/")[0].lower()
+    return first if first in _SPLITS else None
+
+
+def build_cleanup_plan(items: List[dict], include_kept: bool = False,
+                       keep_split: str = "train") -> dict:
+    """Build a keep/remove/review plan from normalised verdict items.
+
+    ``items`` are dicts as returned by
+    :func:`vision_dedup.verdicts.load_review_verdicts` (``a``, ``b``,
+    ``decision``, ``status``, optional ``split_a``/``split_b``).
+    """
+    keep_split = (keep_split or "train").strip().lower()
+    parent: Dict[str, str] = {}
+    split_of: Dict[str, Optional[str]] = {}
+    degree: Dict[str, int] = {}
+    dup_edges, conflict_candidates, review_pairs = [], [], []
+    confirmed_nodes = set()
+
+    def find(x: str) -> str:
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(x: str, y: str) -> None:
+        rx, ry = find(x), find(y)
+        if rx != ry:
+            parent[max(rx, ry)] = min(rx, ry)
+
+    for item in items:
+        a, b = item.get("a"), item.get("b")
+        if not a or not b or a == b:
+            continue
+        split_of.setdefault(a, _infer_split(a, item.get("split_a")))
+        split_of.setdefault(b, _infer_split(b, item.get("split_b")))
+        decision = item.get("decision") or ""
+        edge = {"a": a, "b": b, "decision": decision,
+                "status": item.get("status"),
+                "cross_split": bool(item.get("cross_split"))}
+        if decision == "duplicate" or (
+                include_kept and not decision
+                and item.get("status") == "kept"):
+            edge["confirmed"] = decision == "duplicate"
+            dup_edges.append(edge)
+            union(a, b)
+            degree[a] = degree.get(a, 0) + 1
+            degree[b] = degree.get(b, 0) + 1
+            if edge["confirmed"]:
+                confirmed_nodes.update((a, b))
+        elif decision == "not_duplicate":
+            conflict_candidates.append(edge)
+        else:  # unsure, or unlabelled and not trusted
+            if decision == "unsure" or item.get("status") == "kept":
+                review_pairs.append(edge)
+
+    components: Dict[str, List[str]] = {}
+    for node in list(parent):
+        components.setdefault(find(node), []).append(node)
+
+    conflicts: Dict[str, List[dict]] = {}
+    for edge in conflict_candidates:
+        a, b = edge["a"], edge["b"]
+        if a in parent and b in parent and find(a) == find(b):
+            conflicts.setdefault(find(a), []).append(edge)
+
+    def rep_key(path: str):
+        return (0 if split_of.get(path) == keep_split else 1,
+                -degree.get(path, 0), path)
+
+    actions, component_rows = [], []
+    for idx, root in enumerate(
+            sorted(components, key=lambda r: min(components[r])), 1):
+        members = sorted(components[root])
+        edges = [e for e in dup_edges if find(e["a"]) == root]
+        comp_conflicts = conflicts.get(root, [])
+        representative = min(members, key=rep_key)
+        component_rows.append({
+            "id": idx, "members": members,
+            "representative": representative,
+            "splits": {m: split_of.get(m) for m in members},
+            "edges": edges, "conflicts": comp_conflicts,
+            "cross_split": len({split_of.get(m) for m in members
+                                if split_of.get(m)}) > 1,
+        })
+        for member in members:
+            if comp_conflicts:
+                action, reason = "review", (
+                    "xung đột nhãn: cặp not_duplicate nằm trong cụm "
+                    "duplicate (transitivity conflict)")
+            elif member == representative:
+                action, reason = "keep", (
+                    f"đại diện cụm (ưu tiên split {keep_split})")
+            else:
+                action = "remove"
+                reason = ("trùng với đại diện cụm"
+                          if member in confirmed_nodes
+                          else "trùng theo cặp kept chưa duyệt tay")
+            actions.append({
+                "path": member, "action": action, "reason": reason,
+                "component": idx, "split": split_of.get(member),
+                "keep_instead": (representative
+                                 if action == "remove" else None),
+                "confirmed": member in confirmed_nodes,
+            })
+
+    touched = {row["path"] for row in actions}
+    review_pairs = [e for e in review_pairs
+                    if e["a"] not in touched or e["b"] not in touched]
+    actions.sort(key=lambda r: (r["component"], r["path"]))
+    summary = {
+        "components": len(component_rows),
+        "conflict_components": sum(1 for c in component_rows
+                                   if c["conflicts"]),
+        "keep": sum(1 for r in actions if r["action"] == "keep"),
+        "remove": sum(1 for r in actions if r["action"] == "remove"),
+        "remove_confirmed": sum(1 for r in actions
+                                if r["action"] == "remove"
+                                and r["confirmed"]),
+        "remove_unconfirmed": sum(1 for r in actions
+                                  if r["action"] == "remove"
+                                  and not r["confirmed"]),
+        "review_files": sum(1 for r in actions
+                            if r["action"] == "review"),
+        "review_pairs": len(review_pairs),
+        "cross_split_components": sum(1 for c in component_rows
+                                      if c["cross_split"]),
+    }
+    return {"policy": {"include_kept": include_kept,
+                       "keep_split": keep_split},
+            "summary": summary, "components": component_rows,
+            "actions": actions, "review_pairs": review_pairs}
+
+
+def cleanup_to_markdown(plan: dict) -> str:
+    s = plan["summary"]
+    lines = [
+        "# Kế hoạch làm sạch dataset / cleanup plan",
+        "",
+        f"- Cụm trùng: {s['components']} "
+        f"(cross-split: {s['cross_split_components']}, "
+        f"xung đột nhãn: {s['conflict_components']})",
+        f"- Giữ: {s['keep']} · Đề xuất loại: {s['remove']} "
+        f"(đã duyệt tay: {s['remove_confirmed']}, "
+        f"chưa duyệt: {s['remove_unconfirmed']}) · "
+        f"Cần xem lại: {s['review_files']} file, "
+        f"{s['review_pairs']} cặp",
+        "",
+        "Công cụ chỉ xuất kế hoạch, không xóa file. Đọc kỹ trước khi "
+        "áp dụng `remove.txt`.",
+        "",
+    ]
+    for comp in plan["components"]:
+        flag = " ⚠ xung đột nhãn" if comp["conflicts"] else ""
+        lines.append(f"## Cụm {comp['id']}{flag} — giữ "
+                     f"`{comp['representative']}`")
+        for member in comp["members"]:
+            mark = "giữ" if member == comp["representative"] else "loại"
+            if comp["conflicts"]:
+                mark = "xem lại"
+            lines.append(f"- [{mark}] `{member}` "
+                         f"({comp['splits'].get(member) or '?'})")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def export_cleanup_plan(plan: dict, out_dir: str,
+                        include_unconfirmed: bool = False) -> dict:
+    """Write cleanup.csv / cleanup.json / remove.txt / cleanup.md."""
+    os.makedirs(out_dir, exist_ok=True)
+    paths = {name: os.path.join(out_dir, name) for name in
+             ("cleanup.csv", "cleanup.json", "remove.txt", "cleanup.md")}
+    with open(paths["cleanup.csv"], "w", newline="",
+              encoding="utf-8") as fh:
+        writer = csv.DictWriter(
+            fh, fieldnames=["path", "action", "split", "component",
+                            "keep_instead", "confirmed", "reason"])
+        writer.writeheader()
+        for row in plan["actions"]:
+            writer.writerow({k: row.get(k) for k in writer.fieldnames})
+    with open(paths["cleanup.json"], "w", encoding="utf-8") as fh:
+        json.dump(plan, fh, ensure_ascii=False, indent=2)
+    removals = [r["path"] for r in plan["actions"]
+                if r["action"] == "remove"
+                and (r["confirmed"] or include_unconfirmed)]
+    with open(paths["remove.txt"], "w", encoding="utf-8") as fh:
+        fh.write("".join(p + "\n" for p in removals))
+    with open(paths["cleanup.md"], "w", encoding="utf-8") as fh:
+        fh.write(cleanup_to_markdown(plan))
+    return paths

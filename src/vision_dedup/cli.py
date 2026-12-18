@@ -1,4 +1,4 @@
-"""Command-line interface: `vision-dedup scan|hash|explain|review-calibrate`."""
+"""Command-line interface: `vision-dedup scan|hash|explain|review-calibrate|cleanup-plan`."""
 from __future__ import annotations
 
 import argparse
@@ -8,6 +8,8 @@ import sys
 from .evidence import explain_pair
 from .hashes import (format_hash, hamming, hash_image,
                      hash_image_segments, segment_distance)
+from .cleanup import (build_cleanup_plan, cleanup_to_markdown,
+                      export_cleanup_plan)
 from .review import export_review_queue
 from .verdicts import (calibrate_thresholds, calibration_to_markdown,
                        load_review_verdicts)
@@ -121,7 +123,44 @@ def main(argv: list[str] | None = None) -> int:
     p_cal.add_argument("--current-opponent-embedding", type=float,
                        default=None)
 
+    p_clean = sub.add_parser(
+        "cleanup-plan",
+        help="từ verdict đã điền, xuất kế hoạch giữ/loại/xem lại "
+             "theo cụm trùng (chỉ xuất danh sách, không xóa file)")
+    p_clean.add_argument("review_file",
+                         help="review.csv hoặc review.json đã điền decision")
+    p_clean.add_argument("--out-dir", metavar="DIR",
+                         help="ghi cleanup.csv/json/md + remove.txt vào DIR")
+    p_clean.add_argument("--include-kept", action="store_true",
+                         help="tin cả cặp kept chưa duyệt tay "
+                              "(đánh dấu unconfirmed, mặc định không "
+                              "vào remove.txt)")
+    p_clean.add_argument("--include-unconfirmed", action="store_true",
+                         help="đưa cả đề xuất loại chưa duyệt tay vào remove.txt")
+    p_clean.add_argument("--keep-split", default="train",
+                         help="split ưu tiên giữ đại diện cụm (mặc định train)")
+    p_clean.add_argument("--format", choices=["md", "json"], default="md")
+
     args = parser.parse_args(argv)
+
+    if args.command == "cleanup-plan":
+        try:
+            items = load_review_verdicts(args.review_file)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        plan = build_cleanup_plan(items, include_kept=args.include_kept,
+                                  keep_split=args.keep_split)
+        if args.out_dir:
+            paths = export_cleanup_plan(
+                plan, args.out_dir,
+                include_unconfirmed=args.include_unconfirmed)
+            print(cleanup_to_markdown(plan))
+            print("Đã ghi: " + ", ".join(paths.values()))
+        elif args.format == "json":
+            print(json.dumps(plan, ensure_ascii=False, indent=2))
+        else:
+            print(cleanup_to_markdown(plan))
+        return 0
 
     if args.command == "review-calibrate":
         try:

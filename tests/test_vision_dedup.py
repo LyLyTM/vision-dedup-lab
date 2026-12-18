@@ -23,6 +23,8 @@ from vision_dedup.evidence import (compose_rect, explain_images,  # noqa: E402
 from vision_dedup.scan import scan                           # noqa: E402
 from vision_dedup.review import (build_review_queue,         # noqa: E402
                                  export_review_queue)
+from vision_dedup.cleanup import (build_cleanup_plan,        # noqa: E402
+                                   export_cleanup_plan)
 from vision_dedup.verdicts import (calibrate_thresholds,      # noqa: E402
                                    load_review_verdicts,
                                    normalize_decision)
@@ -1694,6 +1696,86 @@ class TestVerdictCalibration(unittest.TestCase):
                 cli_main(["review-calibrate", path,
                           "--format", "json",
                           "--output", os.path.join(root, "c.json")]), 1)
+
+
+class CleanupPlanTest(unittest.TestCase):
+    def _item(self, a, b, decision="", status="kept"):
+        return {"a": a, "b": b, "decision": decision, "status": status,
+                "cross_split": a.split("/")[0] != b.split("/")[0]}
+
+    def test_cross_split_keeps_train_removes_test(self):
+        plan = build_cleanup_plan([
+            self._item("test/a.pgm", "train/a.pgm", "duplicate")])
+        acts = {r["path"]: r["action"] for r in plan["actions"]}
+        self.assertEqual(acts, {"train/a.pgm": "keep",
+                                "test/a.pgm": "remove"})
+        self.assertEqual(plan["summary"]["cross_split_components"], 1)
+
+    def test_transitive_chain_one_representative(self):
+        plan = build_cleanup_plan([
+            self._item("train/a.pgm", "train/b.pgm", "duplicate"),
+            self._item("train/b.pgm", "test/c.pgm", "duplicate")])
+        self.assertEqual(plan["summary"]["components"], 1)
+        self.assertEqual(plan["summary"]["keep"], 1)
+        self.assertEqual(plan["summary"]["remove"], 2)
+        # b has degree 2 and is in train: representative.
+        rep = plan["components"][0]["representative"]
+        self.assertEqual(rep, "train/b.pgm")
+
+    def test_conflict_demotes_component_to_review(self):
+        plan = build_cleanup_plan([
+            self._item("train/a.pgm", "train/b.pgm", "duplicate"),
+            self._item("train/b.pgm", "train/c.pgm", "duplicate"),
+            self._item("train/a.pgm", "train/c.pgm", "not_duplicate")])
+        self.assertEqual(plan["summary"]["conflict_components"], 1)
+        self.assertEqual(plan["summary"]["remove"], 0)
+        self.assertEqual(plan["summary"]["review_files"], 3)
+
+    def test_unlabelled_kept_only_with_include_kept(self):
+        items = [self._item("train/a.pgm", "test/a.pgm"),
+                 self._item("train/b.pgm", "test/b.pgm", "unsure")]
+        plan = build_cleanup_plan(items)
+        self.assertEqual(plan["summary"]["remove"], 0)
+        self.assertEqual(plan["summary"]["review_pairs"], 2)
+        plan2 = build_cleanup_plan(items, include_kept=True)
+        self.assertEqual(plan2["summary"]["remove"], 1)
+        self.assertEqual(plan2["summary"]["remove_unconfirmed"], 1)
+        self.assertEqual(plan2["summary"]["remove_confirmed"], 0)
+
+    def test_export_remove_txt_confirmed_only_by_default(self):
+        items = [self._item("train/a.pgm", "test/a.pgm", "duplicate"),
+                 self._item("train/b.pgm", "test/b.pgm")]
+        plan = build_cleanup_plan(items, include_kept=True)
+        with tempfile.TemporaryDirectory() as root:
+            paths = export_cleanup_plan(plan, root)
+            with open(paths["remove.txt"], encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "test/a.pgm\n")
+            paths = export_cleanup_plan(plan, root,
+                                        include_unconfirmed=True)
+            with open(paths["remove.txt"], encoding="utf-8") as fh:
+                self.assertEqual(sorted(fh.read().splitlines()),
+                                 ["test/a.pgm", "test/b.pgm"])
+            with open(paths["cleanup.json"], encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["summary"]["remove"], 2)
+
+    def test_cli_cleanup_plan(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "review.csv")
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=[
+                    "status", "a", "split_a", "b", "split_b",
+                    "cross_split", "decision"])
+                writer.writeheader()
+                writer.writerow({"status": "kept", "a": "train/a.pgm",
+                                 "split_a": "train", "b": "test/a.pgm",
+                                 "split_b": "test", "cross_split": "True",
+                                 "decision": "duplicate"})
+            out = os.path.join(root, "plan")
+            self.assertEqual(
+                cli_main(["cleanup-plan", path, "--out-dir", out]), 0)
+            with open(os.path.join(out, "remove.txt"),
+                      encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "test/a.pgm\n")
 
 
 if __name__ == "__main__":
