@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vision-dedup-lab"
-version = "0.21.0"
+version = "0.22.0"
 description = "Perceptual-hash near-duplicate and train/val/test leakage scanner for image datasets (aHash/dHash/pHash + multi-index hashing)."
 readme = "README.md"
 requires-python = ">=3.9"

@@ -33,7 +33,7 @@ from .verify import (VerificationFeatures, WindowSupport,
                      region_embedding, region_embedding_distance,
                      region_gradient_mad, window_support)
 
-__version__ = "0.21.0"
+__version__ = "0.22.0"
 __all__ = [
     "BKTree", "MultiIndex", "UnionFind", "HASHERS", "SEGMENT_WINDOWS",
     "Evidence", "WindowMatch", "explain_images", "explain_pair",

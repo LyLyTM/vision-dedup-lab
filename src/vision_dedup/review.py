@@ -18,9 +18,23 @@ order to work through.  ``export_review_queue`` turns a
   every browser renders BMP), resized to fit a box while keeping
   aspect ratio.
 
-Two orderings, because they answer different questions:
+Three orderings, because they answer different questions:
 
-* ``order="risk"`` (default) — most likely leakage first: kept
+* ``order="rrf"`` (default, v0.22) — the risk groups (kept
+  cross-split, kept same-split, rejected cross-split, rejected
+  same-split) with reciprocal-rank fusion of every
+  duplicate-likelihood signal the queue actually carries (Hamming
+  distance plus whichever verification distances are present on
+  *every* pair) ordering *inside* each group.  The groups stay
+  hard: a same-split exact duplicate must never outrank cross-split
+  leakage just because its distance is 0 (a pure-fusion draft did
+  exactly that and a test caught it).  Inside the leakage group --
+  where v0.21 measured RRF beating both the best single signal
+  and learned weights on the dirty CIFAR-10 queue -- fusion is the
+  honest default.  A signal missing on some pairs is dropped from
+  the fusion rather than imputed, and the signals used are
+  recorded per item (``fusion_signals``).
+* ``order="risk"`` — most likely leakage first: kept
   cross-split pairs, then kept same-split, then rejected cross-split,
   then rejected same-split; inside a group, smaller Hamming distance
   (then smaller embedding distance) first.  Work top-down to confirm
@@ -47,11 +61,18 @@ import struct
 from typing import List, Optional, Tuple
 
 from .hashes import crop_fraction, load_rgb, resize_bilinear
+from .ranking import fuse_scores
 
 Rect = Tuple[float, float, float, float]
 FULL: Rect = (0.0, 0.0, 1.0, 1.0)
 
-_ORDERS = ("risk", "uncertainty")
+_ORDERS = ("rrf", "risk", "uncertainty")
+
+# Verification distances that can join the RRF fusion (smaller =
+# more duplicate-like), in reporting order.
+_FUSION_VERIFICATION_KEYS = ("embedding_distance", "nmad16",
+                             "color_embedding_distance",
+                             "opponent_embedding_distance")
 
 
 def _uncertainty(report, distance: int, verification: Optional[dict]) -> float:
@@ -79,7 +100,7 @@ def _uncertainty(report, distance: int, verification: Optional[dict]) -> float:
 
 
 def build_review_queue(report, *, include_rejected: bool = False,
-                       order: str = "risk",
+                       order: str = "rrf",
                        limit: Optional[int] = None) -> List[dict]:
     """Ordered review items for a scan report (no files written)."""
     if order not in _ORDERS:
@@ -119,7 +140,35 @@ def build_review_queue(report, *, include_rejected: bool = False,
         value = v.get("embedding_distance")
         return value if value is not None else float("inf")
 
-    if order == "risk":
+    if order == "rrf":
+        # Fuse only signals present on every pair: fuse_scores
+        # scores a pair missing a signal as None, and silently
+        # sinking those pairs would punish pairs for a measurement
+        # nobody took.  Kept/cross-split are hard groups (below),
+        # not fusion signals.
+        rows = []
+        for item in items:
+            v = item["verification"] or {}
+            row = {"distance": item["distance"]}
+            for keyname in _FUSION_VERIFICATION_KEYS:
+                row[keyname] = v.get(keyname)
+            rows.append(row)
+        keys = ["distance"] + [
+            k for k in _FUSION_VERIFICATION_KEYS
+            if items and all(r[k] is not None for r in rows)]
+        scores = fuse_scores(rows, score_keys=keys,
+                             method="rrf") if items else []
+        for item, score in zip(items, scores):
+            item["fusion_score"] = round(score, 6)
+            item["fusion_signals"] = list(keys)
+
+        def key(item):
+            group = (0 if item["status"] == "kept" and item["cross_split"]
+                     else 1 if item["status"] == "kept"
+                     else 2 if item["cross_split"] else 3)
+            return (group, item["fusion_score"], item["distance"],
+                    embedding_of(item), item["a"], item["b"])
+    elif order == "risk":
         def key(item):
             group = (0 if item["status"] == "kept" and item["cross_split"]
                      else 1 if item["status"] == "kept"
@@ -189,7 +238,7 @@ def _rects_of(item: dict) -> Tuple[Rect, Rect, str, str]:
 
 def export_review_queue(report, out_dir: str, *,
                         include_rejected: bool = False,
-                        order: str = "risk",
+                        order: str = "rrf",
                         limit: Optional[int] = None,
                         crop_box: int = 192) -> List[dict]:
     """Write index.html + review.csv + review.json + crops/ to out_dir.
@@ -238,7 +287,7 @@ def export_review_queue(report, out_dir: str, *,
         fh.write("\n")
 
     fields = ["rank", "status", "leakage", "cross_split", "a", "split_a",
-              "b", "split_b", "distance", "uncertainty", "relation",
+              "b", "split_b", "distance", "uncertainty", "fusion_score", "relation",
               "window_a", "window_b", "embedding_distance", "nmad16",
               "color_embedding_distance",
               "opponent_embedding_distance",
@@ -253,6 +302,7 @@ def export_review_queue(report, out_dir: str, *,
             writer.writerow({
                 **{k: item.get(k) for k in fields},
                 "relation": ev.get("relation"),
+                "fusion_score": item.get("fusion_score"),
                 "embedding_distance": v.get("embedding_distance"),
                 "nmad16": v.get("nmad16"),
                 "color_embedding_distance":
@@ -270,6 +320,8 @@ def export_review_queue(report, out_dir: str, *,
                 ("cross-split" if item["cross_split"] else "same split"),
                 f"distance {item['distance']}",
                 f"uncertainty {item['uncertainty']:.2f}"]
+        if item.get("fusion_score") is not None:
+            meta.append(f"rrf {item['fusion_score']:.4f}")
         if ev.get("relation"):
             meta.append(ev["relation"])
         if v.get("embedding_distance") is not None:

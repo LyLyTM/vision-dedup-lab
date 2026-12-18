@@ -1564,6 +1564,77 @@ class TestReviewQueue(unittest.TestCase):
                 cli_main(["scan", root, "--review-limit", "0"])
 
 
+class TestRrfDefaultOrder(unittest.TestCase):
+    """v0.22: RRF fusion is the default review-queue order."""
+
+    def _report(self, root, **kwargs):
+        os.makedirs(os.path.join(root, "train"))
+        os.makedirs(os.path.join(root, "test"))
+        img = make_image(71)
+        write_pgm(img, os.path.join(root, "train", "a.pgm"))
+        write_pgm(crop_frac(img, .11, .11, .89, .89),
+                  os.path.join(root, "test", "a_crop.pgm"))
+        other = make_image(72)
+        write_pgm(other, os.path.join(root, "train", "b.pgm"))
+        write_pgm(brightness(other, 15),
+                  os.path.join(root, "train", "b_bright.pgm"))
+        write_pgm(make_image(73), os.path.join(root, "test", "c.pgm"))
+        return scan(root, method="segment", threshold=8, **kwargs)
+
+    def test_default_order_is_rrf_with_recorded_signals(self):
+        with tempfile.TemporaryDirectory() as root:
+            report = self._report(root)
+            queue = build_review_queue(report)
+            self.assertTrue(queue)
+            self.assertTrue(queue[0]["leakage"])
+            # No verification ran: only distance + priority signals,
+            # nothing imputed for the missing measurements.
+            self.assertEqual(queue[0]["fusion_signals"], ["distance"])
+            # Hard groups: leakage first even though the same-split
+            # brightness duplicate has the smaller distance.
+            groups = [(0 if i["status"] == "kept" and i["cross_split"]
+                       else 1 if i["status"] == "kept"
+                       else 2 if i["cross_split"] else 3)
+                      for i in queue]
+            self.assertEqual(groups, sorted(groups))
+            explicit = build_review_queue(report, order="rrf")
+            self.assertEqual([(i["a"], i["b"]) for i in queue],
+                             [(i["a"], i["b"]) for i in explicit])
+
+    def test_verification_signals_join_fusion_when_present(self):
+        with tempfile.TemporaryDirectory() as root:
+            report = self._report(root, verify_embedding_max=2.0,
+                                  verify_nmad_max=1e9)
+            queue = build_review_queue(report, include_rejected=True)
+            self.assertEqual(
+                queue[0]["fusion_signals"],
+                ["distance", "embedding_distance", "nmad16"])
+            out = os.path.join(root, "review")
+            export_review_queue(report, out, include_rejected=True)
+            with open(os.path.join(out, "review.json"),
+                      encoding="utf-8") as fh:
+                data = json.load(fh)
+            self.assertEqual(data["order"], "rrf")
+            self.assertIn("fusion_score", data["items"][0])
+            with open(os.path.join(out, "review.csv"),
+                      encoding="utf-8", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertIn("fusion_score", rows[0])
+            self.assertNotEqual(rows[0]["fusion_score"], "")
+
+    def test_cli_default_review_order_is_rrf(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._report(root)
+            out = os.path.join(root, "review")
+            code = cli_main(["scan", root, "--method", "segment",
+                             "--review-dir", out,
+                             "--output", os.path.join(root, "r.md")])
+            self.assertEqual(code, 0)
+            with open(os.path.join(out, "review.json"),
+                      encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["order"], "rrf")
+
+
 class TestVerdictCalibration(unittest.TestCase):
     """v0.16: read review verdicts back, calibrate thresholds."""
 

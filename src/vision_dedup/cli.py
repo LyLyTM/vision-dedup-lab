@@ -81,11 +81,14 @@ def main(argv: list[str] | None = None) -> int:
                              "index.html (crop cửa sổ thắng cạnh nhau) "
                              "+ review.csv (cột decision/notes) + "
                              "review.json + crops/*.bmp")
-    p_scan.add_argument("--review-order", choices=["risk", "uncertainty"],
-                        default="risk",
-                        help="risk = rò rỉ chắc chắn trước; "
-                             "uncertainty = cặp sát ngưỡng (khó quyết "
-                             "nhất) trước")
+    p_scan.add_argument("--review-order",
+                        choices=["rrf", "risk", "uncertainty"],
+                        default="rrf",
+                        help="rrf = gộp hạng mọi tín hiệu kiểm chứng "
+                             "(mặc định v0.22, thắng tín hiệu đơn và "
+                             "trọng số học ở v0.21); risk = rò rỉ chắc "
+                             "chắn trước; uncertainty = cặp sát ngưỡng "
+                             "(khó quyết nhất) trước")
     p_scan.add_argument("--review-include-rejected", action="store_true",
                         help="đưa cả cặp bị kiểm chứng loại vào hàng "
                              "đợi (kiểm toán âm tính giả của bộ lọc)")
