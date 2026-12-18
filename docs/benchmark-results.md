@@ -95,7 +95,7 @@ Segment hash = 35 cửa sổ (toàn ảnh + tâm 4 thang + 4 góc × 3 thang + 6
 
 Cặp ảnh khác nhau (1,770 cặp): pHash toàn cục TB 31.6, nhỏ nhất 16, FPR@10 = 0.0000; segment TB 15.9, nhỏ nhất 6, FPR@8 = 0.0034, FPR@10 = 0.0192.
 
-Chi phí hash mỗi ảnh (96×96, Python thuần): pHash 9.3 ms, segment 326.2 ms (~35×). Đổi lại, crop tâm/góc mà pHash toàn cục bỏ sót hoàn toàn (recall 0) được segment bắt gần như trọn ở ngưỡng 8; cái giá là FPR@8 tăng từ 0 lên ~0,003 và ngưỡng segment nên giữ ≤ 8. Từ v0.4, dải cạnh (edge strips) xử lý crop đổi tỉ lệ khung wide/tall và crop sát một cạnh — trước đây recall@8 chỉ 0,05–0,65, nay 1,000 ở các tỉ lệ giữa-thang trong bảng trên; crop lệch tâm mạnh vẫn là giới hạn thật còn lại.
+Chi phí hash mỗi ảnh (96×96, Python thuần): pHash 9.3 ms, segment 326.2 ms (~35×) tại thời điểm đo bảng này; từ v0.6 nhanh hơn ~8,7× với hash giống hệt (xem mục 5). Đổi lại, crop tâm/góc mà pHash toàn cục bỏ sót hoàn toàn (recall 0) được segment bắt gần như trọn ở ngưỡng 8; cái giá là FPR@8 tăng từ 0 lên ~0,003 và ngưỡng segment nên giữ ≤ 8. Từ v0.4, dải cạnh (edge strips) xử lý crop đổi tỉ lệ khung wide/tall và crop sát một cạnh — trước đây recall@8 chỉ 0,05–0,65, nay 1,000 ở các tỉ lệ giữa-thang trong bảng trên; crop lệch tâm mạnh vẫn là giới hạn thật còn lại.
 
 ## 3. Tìm kiếm gần trùng: brute force vs BK-tree vs multi-index hashing
 
@@ -127,3 +127,15 @@ Sinh bởi `benchmarks/bench_evidence.py 30` (30 ảnh gốc 80×80, ngưỡng 8
 | crop_then_crop | 1.000 | 5.0 | 1.000 | 0.851 |
 
 Cả hai reframe ngược góc (A góc trên-trái 80%, B góc dưới-phải 80%): recall@8 0,733, dist TB 7,5, quan hệ 22 `shared_subregion` + 8 `no_match`, không khẳng định crop sai lần nào. Ảnh không liên quan (30 cặp kề): dist TB 16,2, min 10, 30/30 `no_match`. Chuỗi tích lũy crop78 → +sáng → +nhiễu → +lượng tử hóa 16 mức → +resize 0,5: dist TB 2,4 → 3,1 → 3,7 → 3,5 → 3,8, recall@8 = 1,000 và quan hệ `b_is_crop_of_a` đúng 30/30 ở mọi bước.
+
+## 5. Tốc độ hash: v0.6 vs trước v0.6
+
+Sinh bởi `benchmarks/bench_hash_speed.py` (12 ảnh tổng hợp 96×96, cùng máy, cùng lượt chạy; benchmark assert hash giống hệt từng bit so với cài đặt reference trước-v0.6 — DCT 32×32 đầy đủ, sao chép crop từng cửa sổ, `bin(x).count("1")` — trước khi bấm giờ).
+
+| Thao tác | v0.6 | Trước v0.6 | Nhanh hơn |
+|---|---|---|---|
+| pHash (1 cửa sổ) | 697 µs | 6.042 µs | 8,7× |
+| Segment pHash (35 cửa sổ) | 24,0 ms | 208,3 ms | 8,7× |
+| `segment_distance` (1.225 cặp) | 140 µs | 923 µs | 6,6× |
+
+Nguyên nhân: pHash chỉ đọc góc tần số thấp 8×8 của DCT 32×32 (10.240 thay vì 65.536 phép nhân-cộng, giữ nguyên thứ tự cộng từng hệ số), cửa sổ segment được resize tại chỗ thay vì sao chép crop, và Hamming dùng `int.bit_count()`. Giá trị hash không đổi nên cache quét tăng dần cũ vẫn dùng được.

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import os
+from operator import mul as _mul
 from typing import List, Sequence, Tuple
 
 Matrix = List[List[float]]
@@ -87,22 +88,40 @@ def resize_bilinear(img: Matrix, out_w: int, out_h: int) -> Matrix:
     in_w = len(img[0]) if in_h else 0
     if in_w == 0 or in_h == 0:
         raise ValueError("empty image")
+    return _resize_region(img, 0, 0, in_w, in_h, out_w, out_h)
+
+
+def _resize_region(img: Matrix, ix0: int, iy0: int, ix1: int, iy1: int,
+                   out_w: int, out_h: int) -> Matrix:
+    """Bilinear-resize the sub-rectangle img[iy0:iy1][ix0:ix1] in place.
+
+    Bit-for-bit identical to resize_bilinear(crop, ...) on the cropped
+    copy (same source coordinates, same arithmetic order), but avoids
+    materialising the crop — segment hashing resizes 35 windows per
+    image and the copies were pure overhead. Column sampling parameters
+    are hoisted out of the row loop for the same reason.
+    """
+    in_w = ix1 - ix0
+    in_h = iy1 - iy0
+    cols = []
+    for ox in range(out_w):
+        src_x = (ox + 0.5) * in_w / out_w - 0.5
+        x0 = max(0, min(in_w - 1, math.floor(src_x)))
+        x1 = min(in_w - 1, x0 + 1)
+        fx = min(1.0, max(0.0, src_x - x0))
+        cols.append((ix0 + x0, ix0 + x1, fx, 1.0 - fx))
     out: Matrix = []
     for oy in range(out_h):
         src_y = (oy + 0.5) * in_h / out_h - 0.5
         y0 = max(0, min(in_h - 1, math.floor(src_y)))
         y1 = min(in_h - 1, y0 + 1)
         fy = min(1.0, max(0.0, src_y - y0))
-        row = []
-        for ox in range(out_w):
-            src_x = (ox + 0.5) * in_w / out_w - 0.5
-            x0 = max(0, min(in_w - 1, math.floor(src_x)))
-            x1 = min(in_w - 1, x0 + 1)
-            fx = min(1.0, max(0.0, src_x - x0))
-            top = img[y0][x0] * (1 - fx) + img[y0][x1] * fx
-            bot = img[y1][x0] * (1 - fx) + img[y1][x1] * fx
-            row.append(top * (1 - fy) + bot * fy)
-        out.append(row)
+        wy0 = 1.0 - fy
+        row0 = img[iy0 + y0]
+        row1 = img[iy0 + y1]
+        out.append([(row0[x0] * wx0 + row0[x1] * fx) * wy0
+                    + (row1[x0] * wx0 + row1[x1] * fx) * fy
+                    for x0, x1, fx, wx0 in cols])
     return out
 
 
@@ -114,9 +133,21 @@ def _bits_to_int(bits: Sequence[bool]) -> int:
     return value
 
 
+def _full_bounds(img: Matrix) -> Tuple[int, int, int, int]:
+    h = len(img)
+    w = len(img[0]) if h else 0
+    if w == 0 or h == 0:
+        raise ValueError("empty image")
+    return (0, 0, w, h)
+
+
 def ahash(img: Matrix, size: int = 8) -> int:
     """Average hash: bit = pixel above the mean of the downscaled image."""
-    small = resize_bilinear(img, size, size)
+    return _ahash_region(img, *_full_bounds(img), size)
+
+
+def _ahash_region(img, ix0, iy0, ix1, iy1, size: int = 8) -> int:
+    small = _resize_region(img, ix0, iy0, ix1, iy1, size, size)
     flat = [v for row in small for v in row]
     mean = sum(flat) / len(flat)
     return _bits_to_int([v > mean for v in flat])
@@ -124,7 +155,11 @@ def ahash(img: Matrix, size: int = 8) -> int:
 
 def dhash(img: Matrix, size: int = 8) -> int:
     """Difference hash: bit = pixel brighter than its right neighbour."""
-    small = resize_bilinear(img, size + 1, size)
+    return _dhash_region(img, *_full_bounds(img), size)
+
+
+def _dhash_region(img, ix0, iy0, ix1, iy1, size: int = 8) -> int:
+    small = _resize_region(img, ix0, iy0, ix1, iy1, size + 1, size)
     bits = [
         small[y][x] > small[y][x + 1] for y in range(size) for x in range(size)
     ]
@@ -143,21 +178,36 @@ def _cos_table(n: int) -> Matrix:
 
 def _dct2d(img: Matrix) -> Matrix:
     """2-D DCT-II (unnormalised) of a square matrix, separable."""
+    return _dct2d_low(img, len(img))
+
+
+def _dct2d_low(img: Matrix, size: int) -> Matrix:
+    """Top-left ``size`` x ``size`` block of the 2-D DCT-II.
+
+    pHash reads only the low-frequency corner (8x8 of a 32x32 DCT), so
+    computing the full transform wastes ~6.4x of the multiply-adds
+    (65,536 vs 10,240 at 32->8). Each retained coefficient is the same
+    sum in the same order as the full transform, so results are
+    bit-for-bit identical; sum(map(mul, ...)) keeps that order while
+    moving the inner loop into C.
+    """
     n = len(img)
     cos = _cos_table(n)
-
-    def dct1d(vec: Sequence[float]) -> List[float]:
-        return [sum(vec[x] * cos[u][x] for x in range(n)) for u in range(n)]
-
-    tmp = [dct1d(row) for row in img]                       # rows
-    cols = [dct1d([tmp[y][x] for y in range(n)]) for x in range(n)]
-    return [[cols[x][y] for x in range(n)] for y in range(n)]
+    tmp = [[sum(map(_mul, row, cos[u])) for u in range(size)] for row in img]
+    cols = list(zip(*tmp))
+    return [[sum(map(_mul, cols[x], cos[y])) for x in range(size)]
+            for y in range(size)]
 
 
 def phash(img: Matrix, size: int = 8, highfreq: int = 32) -> int:
     """Perceptual hash: sign of low-frequency DCT coefficients vs median."""
-    small = resize_bilinear(img, highfreq, highfreq)
-    dct = _dct2d(small)
+    return _phash_region(img, *_full_bounds(img), size, highfreq)
+
+
+def _phash_region(img, ix0, iy0, ix1, iy1,
+                  size: int = 8, highfreq: int = 32) -> int:
+    small = _resize_region(img, ix0, iy0, ix1, iy1, highfreq, highfreq)
+    dct = _dct2d_low(small, size)
     coeffs = [dct[y][x] for y in range(size) for x in range(size)]
     rest = sorted(coeffs[1:])  # exclude DC term from the median
     median = rest[len(rest) // 2]
@@ -165,6 +215,8 @@ def phash(img: Matrix, size: int = 8, highfreq: int = 32) -> int:
 
 
 HASHERS = {"ahash": ahash, "dhash": dhash, "phash": phash}
+_REGION_HASHERS = {"ahash": _ahash_region, "dhash": _dhash_region,
+                   "phash": _phash_region}
 
 
 def hash_image(path: str, method: str = "phash") -> int:
@@ -173,8 +225,15 @@ def hash_image(path: str, method: str = "phash") -> int:
     return HASHERS[method](load_grayscale(path))
 
 
-def hamming(a: int, b: int) -> int:
-    return bin(a ^ b).count("1")
+try:
+    (0).bit_count  # Python >= 3.10
+
+    def hamming(a: int, b: int) -> int:
+        return (a ^ b).bit_count()
+except AttributeError:  # Python 3.9 fallback (requires-python >= 3.9)
+
+    def hamming(a: int, b: int) -> int:
+        return bin(a ^ b).count("1")
 
 
 def format_hash(value: int) -> str:
@@ -212,7 +271,12 @@ def format_hash(value: int) -> str:
 # shrinks (mean ~16 instead of ~32) and the false-positive rate at
 # threshold 8 rises from 0 to ~0.003. Use threshold <= 8 for segment
 # mode, and expect ~35x the hashing cost of a single global hash
-# (the incremental scan cache amortises this on re-scans).
+# (the incremental scan cache amortises this on re-scans). Since
+# v0.6 the per-window cost itself is much lower — pHash computes only
+# the 8x8 low-frequency DCT block it actually reads, windows are
+# resized in place without crop copies, and Hamming distance uses
+# int.bit_count — with bit-for-bit identical hashes (golden-hash and
+# reference-implementation tests pin this down).
 def _center(frac: float) -> Tuple[float, float, float, float]:
     m = (1.0 - frac) / 2.0
     return (m, m, 1.0 - m, 1.0 - m)
@@ -266,13 +330,34 @@ def segment_hashes(img: Matrix, method: str = "phash") -> Tuple[int, ...]:
     if method not in HASHERS:
         raise ValueError(
             f"unknown method {method!r}; choose from {sorted(HASHERS)}")
-    hasher = HASHERS[method]
-    return tuple(hasher(crop_fraction(img, *win)) for win in SEGMENT_WINDOWS)
+    region_hasher = _REGION_HASHERS[method]
+    h = len(img)
+    w = len(img[0]) if h else 0
+    if w == 0 or h == 0:
+        raise ValueError("empty image")
+    out = []
+    for x0, y0, x1, y1 in SEGMENT_WINDOWS:
+        # Same integer bounds crop_fraction would produce, but the
+        # window is resized in place instead of copied first.
+        ix0 = min(w - 1, max(0, int(x0 * w)))
+        iy0 = min(h - 1, max(0, int(y0 * h)))
+        ix1 = min(w, max(ix0 + 1, int(round(x1 * w))))
+        iy1 = min(h, max(iy0 + 1, int(round(y1 * h))))
+        out.append(region_hasher(img, ix0, iy0, ix1, iy1))
+    return tuple(out)
 
 
 def segment_distance(a: Sequence[int], b: Sequence[int]) -> int:
     """Minimum Hamming distance over all window pairs of two images."""
-    return min(hamming(x, y) for x in a for y in b)
+    best = 65  # one more than any 64-bit Hamming distance
+    for x in a:
+        for y in b:
+            d = hamming(x, y)
+            if d < best:
+                best = d
+                if best == 0:
+                    return 0
+    return best
 
 
 def hash_image_segments(path: str,

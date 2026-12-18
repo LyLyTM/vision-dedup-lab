@@ -2,7 +2,7 @@
 
 **Tìm ảnh trùng / gần trùng và rò rỉ train–val–test trong dataset thị giác máy tính** bằng perceptual hash (aHash / dHash / pHash / **segment hash chống crop**) kết hợp **multi-index hashing** — tìm kiếm chính xác trong không gian Hamming mà không cần so sánh mọi cặp ảnh.
 
-> **English summary:** A zero-dependency Python tool that finds exact/near-duplicate images and train/val/test leakage in image datasets. It implements aHash, dHash and pHash from scratch, and searches 64-bit hashes with multi-index hashing (Norouzi et al., TPAMI 2014) instead of O(n²) pairwise comparison — measured ~119× fewer Hamming-distance evaluations than brute force at n=22,000, with results verified identical to brute force. v0.2 adds crop-resistant segment hashing (window pHash ladder, min-over-window-pairs distance): centre/corner crops that move the global pHash 23–34 bits (recall 0) are caught at threshold 8. v0.3 adds an incremental hash cache (JSON, keyed by path+size+mtime). v0.4 adds edge strips (full-width/full-height bands, 35 windows total): wide/tall aspect-ratio crops and edge-flush crops, previously recall 0.05–0.65, now reach recall 1.000 at threshold 8 on the synthetic benchmark, at a measured false-positive cost of 0.0034; the cache amortises the hashing cost (60-image re-scan 19.8 s cold → 0.58 s warm). v0.5 adds an evidence trail: instead of a bare similarity score, each segment-mode pair explains *how* it matches — same frame, crop of the other (with the crop rectangle recovered by window composition), or shared sub-region — measured at 0.90–1.00 relation accuracy and 0.85–0.95 crop-rectangle IoU on transformation chains, with no relation claimed for unrelated pairs. Ships with a CLI (Markdown/JSON reports, CI-friendly exit code), unit tests, a reproducible synthetic benchmark, and a demo.
+> **English summary:** A zero-dependency Python tool that finds exact/near-duplicate images and train/val/test leakage in image datasets. It implements aHash, dHash and pHash from scratch, and searches 64-bit hashes with multi-index hashing (Norouzi et al., TPAMI 2014) instead of O(n²) pairwise comparison — measured ~119× fewer Hamming-distance evaluations than brute force at n=22,000, with results verified identical to brute force. v0.2 adds crop-resistant segment hashing (window pHash ladder, min-over-window-pairs distance): centre/corner crops that move the global pHash 23–34 bits (recall 0) are caught at threshold 8. v0.3 adds an incremental hash cache (JSON, keyed by path+size+mtime). v0.4 adds edge strips (full-width/full-height bands, 35 windows total): wide/tall aspect-ratio crops and edge-flush crops, previously recall 0.05–0.65, now reach recall 1.000 at threshold 8 on the synthetic benchmark, at a measured false-positive cost of 0.0034; the cache amortises the hashing cost (60-image re-scan 19.8 s cold → 0.58 s warm). v0.5 adds an evidence trail: instead of a bare similarity score, each segment-mode pair explains *how* it matches — same frame, crop of the other (with the crop rectangle recovered by window composition), or shared sub-region — measured at 0.90–1.00 relation accuracy and 0.85–0.95 crop-rectangle IoU on transformation chains, with no relation claimed for unrelated pairs. v0.6 makes hashing ~8.7x faster with bit-for-bit identical hashes (low-frequency-only DCT, in-place window resize, int.bit_count). Ships with a CLI (Markdown/JSON reports, CI-friendly exit code), unit tests, a reproducible synthetic benchmark, and a demo.
 
 ## Vì sao cần?
 
@@ -46,7 +46,7 @@ Multi-index hashing hợp với chế độ này hơn: chia hash thành 4 khối
 
 Trước v0.4, thang 17 cửa sổ vuông mù trước crop đổi tỉ lệ khung: không cửa sổ vuông nào khớp một khung wide/tall, recall@8 chỉ **0,05–0,65** (đo trên 40 ảnh, quét bố cục). Dải cạnh sửa đúng điểm này — bố cục 0,82/0,70 bị loại vì khớp đúng tỉ lệ crop trong benchmark, thang 0,88/0,76/0,64 giữ nguyên tính "giữa-thang" trung thực.
 
-Cái giá, cũng đo thật: 1.225 cặp cửa sổ khiến khoảng cách min giữa ảnh *khác nhau* co lại (TB 15,9 thay vì 31,6), FPR@8 tăng từ 0 lên **0,0034** (1.770 cặp âm tính) và chi phí hash ~35× (326 ms vs 9 ms mỗi ảnh 96×96, Python thuần — cache tăng dần ở mục dưới bù lại khi quét lặp). Vì vậy segment dùng ngưỡng mặc định **8** (đừng dùng 10: FPR@10 = 0,0192). Crop lệch tâm mạnh vẫn là giới hạn thật còn lại (recall@8 0,883).
+Cái giá, cũng đo thật: 1.225 cặp cửa sổ khiến khoảng cách min giữa ảnh *khác nhau* co lại (TB 15,9 thay vì 31,6), FPR@8 tăng từ 0 lên **0,0034** (1.770 cặp âm tính) và chi phí hash ~35× so với một pHash đơn (từ v0.6: ~24 ms vs ~0,7 ms mỗi ảnh 96×96, Python thuần — cache tăng dần ở mục dưới bù lại khi quét lặp). Vì vậy segment dùng ngưỡng mặc định **8** (đừng dùng 10: FPR@10 = 0,0192). Crop lệch tâm mạnh vẫn là giới hạn thật còn lại (recall@8 0,883).
 
 ```bash
 vision-dedup scan ./dataset --method segment            # ngưỡng mặc định 8
@@ -90,6 +90,20 @@ vision-dedup explain anh_goc.jpg anh_bi_crop.jpg          # exit 0 nếu khớp,
 vision-dedup explain anh_goc.jpg anh_bi_crop.jpg --format json
 # báo cáo scan --method segment (MD + JSON) tự kèm evidence cho mỗi cặp
 ```
+
+## v0.6 — Hash nhanh hơn ~8,7×, hash giống hệt từng bit
+
+Điểm nghẽn hóa ra không nằm ở thuật toán mà ở việc tính thừa: pHash chỉ đọc góc tần số thấp 8×8 của DCT 32×32 nhưng bản cũ tính toàn bộ transform (65.536 phép nhân-cộng thay vì 10.240), segment hash sao chép từng cửa sổ crop trước khi resize, và khoảng cách Hamming đếm bit bằng `bin(x).count("1")`. v0.6 sửa cả ba — DCT chỉ tính khối 8×8 cần đọc (mỗi hệ số giữ nguyên thứ tự cộng nên kết quả giống hệt), resize cửa sổ tại chỗ không sao chép, `int.bit_count()` (fallback cho Python 3.9) — và khóa tính tương đương bằng test đối chiếu cài đặt reference trước-v0.6 cùng golden hash.
+
+Đo cùng máy, cùng ảnh (`benchmarks/bench_hash_speed.py`, benchmark tự assert hash giống hệt trước khi bấm giờ, 12 ảnh tổng hợp 96×96):
+
+| Thao tác | v0.6 | Trước v0.6 | Nhanh hơn |
+|---|---|---|---|
+| pHash (1 cửa sổ) | 697 µs | 6.042 µs | **8,7×** |
+| Segment pHash (35 cửa sổ) | 24,0 ms | 208,3 ms | **8,7×** |
+| `segment_distance` (1.225 cặp) | 140 µs | 923 µs | **6,6×** |
+
+Cache hash cũ dùng lại được nguyên vẹn vì giá trị hash không đổi. Giới hạn còn lại: vẫn Python thuần — ảnh lớn thật vẫn tốn chi phí giải mã + resize cửa sổ đầu tiên, và so sánh mọi cặp segment vẫn là 1.225 khoảng cách Hamming mỗi cặp ảnh.
 
 ## Cài đặt & dùng
 
@@ -138,11 +152,12 @@ PYTHONPATH=src python3 examples_demo.py
 ## Kiểm chứng
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests   # 31 test
+PYTHONPATH=src python3 -m unittest discover -s tests   # 35 test
 PYTHONPATH=src python3 benchmarks/bench.py             # sinh lại docs/benchmark-results.md
+python3 benchmarks/bench_hash_speed.py                 # v0.6 vs trước-v0.6, tự assert hash giống hệt
 ```
 
-Test bao gồm: evidence trail khớp biến đổi thật (cùng khung/crop tâm/crop wide/cả hai reframe/không liên quan, khung crop trong một thang, CLI `explain`, evidence trong báo cáo scan), tính đúng của cả ba hash, segment hash bắt được crop tâm/góc/wide/tall/sát cạnh mà pHash toàn cục bỏ sót (kể cả quét rò rỉ ảnh bị crop lọt split), multi-index và BK-tree khớp brute force ở nhiều bán kính (kể cả bán kính lớn rơi về quét tuyến tính), phát hiện rò rỉ + file hỏng khi quét, cache tăng dần (dùng lại toàn bộ, file đổi/xóa, cache hỏng/khác method/thang cửa sổ cũ), và mã thoát CI.
+Test bao gồm: tối ưu tốc độ v0.6 không đổi hash (DCT khối thấp vs DCT đầy đủ, segment tại chỗ vs crop-rồi-hash, Hamming/`segment_distance` vs reference, ảnh rỗng bị từ chối), evidence trail khớp biến đổi thật (cùng khung/crop tâm/crop wide/cả hai reframe/không liên quan, khung crop trong một thang, CLI `explain`, evidence trong báo cáo scan), tính đúng của cả ba hash, segment hash bắt được crop tâm/góc/wide/tall/sát cạnh mà pHash toàn cục bỏ sót (kể cả quét rò rỉ ảnh bị crop lọt split), multi-index và BK-tree khớp brute force ở nhiều bán kính (kể cả bán kính lớn rơi về quét tuyến tính), phát hiện rò rỉ + file hỏng khi quét, cache tăng dần (dùng lại toàn bộ, file đổi/xóa, cache hỏng/khác method/thang cửa sổ cũ), và mã thoát CI.
 
 ## Cấu trúc
 
@@ -165,6 +180,7 @@ docs/         kết quả benchmark sinh tự động
 - [x] Quét tăng dần (lưu hash, chỉ xử lý file mới/đổi) cho dataset lớn chạy lại nhiều lần — xong ở v0.3, xem mục trên
 - [x] Evidence trail: giải thích quan hệ biến đổi + khung crop thay vì điểm số trần — xong ở v0.5
 - [ ] Tùy chọn embedding (CLIP/DINO) cho trùng lặp ngữ nghĩa, đối chiếu với hash cổ điển
+- [x] Tối ưu tốc độ hash (DCT khối tần số thấp, resize tại chỗ, `bit_count`) — xong ở v0.6, nhanh ~8,7×, hash giống hệt
 - [ ] Benchmark trên dataset thật công khai
 
 ## Giấy phép

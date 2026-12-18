@@ -7,7 +7,7 @@ from .hashes import (HASHERS, SEGMENT_WINDOWS, crop_fraction, format_hash,
 from .evidence import Evidence, WindowMatch, explain_images, explain_pair, window_name
 from .scan import ScanReport, scan
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 __all__ = [
     "BKTree", "MultiIndex", "UnionFind", "HASHERS", "SEGMENT_WINDOWS",
     "Evidence", "WindowMatch", "explain_images", "explain_pair",

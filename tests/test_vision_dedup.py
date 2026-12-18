@@ -13,7 +13,7 @@ from synth import (CROP_TRANSFORMS, TRANSFORMS, brightness,  # noqa: E402
 from vision_dedup.index import BKTree, MultiIndex, UnionFind            # noqa: E402
 from vision_dedup.cli import main as cli_main                # noqa: E402
 from vision_dedup.hashes import (HASHERS, SEGMENT_WINDOWS,  # noqa: E402
-                                 hamming, hash_image, phash,
+                                 crop_fraction, hamming, hash_image, phash,
                                  segment_distance, segment_hashes)
 from vision_dedup.evidence import (compose_rect, explain_images,  # noqa: E402
                                    explain_pair, window_name)
@@ -403,6 +403,83 @@ class TestEvidence(unittest.TestCase):
             self.assertEqual(cli_main(["explain", a, b]), 0)
             write_pgm(make_image(6), b)
             self.assertEqual(cli_main(["explain", a, b]), 1)
+
+
+class TestHashSpeedOptimisations(unittest.TestCase):
+    """v0.6 speedups must not change a single hash bit.
+
+    The reference implementations here are the pre-v0.6 algorithms:
+    full 32x32 DCT for pHash, crop-copy-then-hash per segment window,
+    bin(x).count("1") Hamming distance.
+    """
+
+    @staticmethod
+    def _ref_phash(img, size=8, highfreq=32):
+        import math
+
+        from vision_dedup.hashes import resize_bilinear
+        small = resize_bilinear(img, highfreq, highfreq)
+        n = highfreq
+        cos = [[math.cos((2 * x + 1) * u * math.pi / (2 * n))
+                for x in range(n)] for u in range(n)]
+
+        def dct1d(vec):
+            return [sum(vec[x] * cos[u][x] for x in range(n))
+                    for u in range(n)]
+
+        tmp = [dct1d(row) for row in small]
+        cols = [dct1d([tmp[y][x] for y in range(n)]) for x in range(n)]
+        dct = [[cols[x][y] for x in range(n)] for y in range(n)]
+        coeffs = [dct[y][x] for y in range(size) for x in range(size)]
+        rest = sorted(coeffs[1:])
+        median = rest[len(rest) // 2]
+        value = 0
+        for c in coeffs:
+            value = (value << 1) | (1 if c > median else 0)
+        return value
+
+    def test_phash_low_dct_matches_full_dct(self):
+        rng = random.Random(20261218)
+        images = [make_image(i) for i in range(4)]
+        images.append([[rng.uniform(0, 255) for _ in range(37)]
+                       for _ in range(53)])  # non-square, odd size
+        images.append([[128.0] * 16 for _ in range(16)])  # constant
+        for img in images:
+            self.assertEqual(phash(img), self._ref_phash(img))
+            self.assertEqual(phash(img, size=4, highfreq=16),
+                             self._ref_phash(img, size=4, highfreq=16))
+
+    def test_segment_hashes_match_crop_then_hash(self):
+        rng = random.Random(7)
+        images = [make_image(3),
+                  [[rng.uniform(0, 255) for _ in range(61)]
+                   for _ in range(43)]]
+        for img in images:
+            for method, hasher in HASHERS.items():
+                want = tuple(hasher(crop_fraction(img, *win))
+                             for win in SEGMENT_WINDOWS)
+                self.assertEqual(segment_hashes(img, method), want)
+
+    def test_hamming_and_segment_distance_match_reference(self):
+        rng = random.Random(11)
+        for _ in range(200):
+            a, b = rng.getrandbits(64), rng.getrandbits(64)
+            self.assertEqual(hamming(a, b), bin(a ^ b).count("1"))
+        for _ in range(50):
+            a = [rng.getrandbits(64) for _ in range(35)]
+            b = [rng.getrandbits(64) for _ in range(35)]
+            want = min(bin(x ^ y).count("1") for x in a for y in b)
+            self.assertEqual(segment_distance(a, b), want)
+        self.assertEqual(segment_distance([5, 9], [9, 12]), 0)
+
+    def test_empty_image_rejected(self):
+        for hasher in HASHERS.values():
+            with self.assertRaises(ValueError):
+                hasher([])
+            with self.assertRaises(ValueError):
+                hasher([[]])
+        with self.assertRaises(ValueError):
+            segment_hashes([])
 
 
 if __name__ == "__main__":
