@@ -1,4 +1,4 @@
-"""Command-line interface: `vision-dedup scan|hash|explain|review-sample|review-calibrate|review-rank|cleanup-plan`."""
+"""Command-line interface: `vision-dedup scan|hash|explain|review-sample|review-calibrate|review-rank|cleanup-plan|embed|embed-pairs`."""
 from __future__ import annotations
 
 import argparse
@@ -20,6 +20,8 @@ from .verdicts import (SIGNALS, calibrate_thresholds,
                        calibration_to_markdown, load_review_verdicts)
 from .sampling import (ALLOCATIONS, stratified_review_sample,
                        weighted_estimates, weighted_to_markdown)
+from .neural import (PRESETS, OnnxEmbedder, load_embeddings,
+                     pairs_below_threshold, save_embeddings)
 from .scan import scan
 
 
@@ -235,6 +237,33 @@ def main(argv: list[str] | None = None) -> int:
                               "Cặp không có điểm này — verdict người "
                               "duyệt — tham gia mọi ngưỡng")
     p_clean.add_argument("--format", choices=["md", "json"], default="md")
+
+    p_embed = sub.add_parser(
+        "embed",
+        help="embedding thần kinh (CLIP/DINO qua ONNX, extra tùy chọn "
+             "[neural]) cho các file ảnh -> JSON; model do người dùng "
+             "cung cấp, gói không tải trọng số")
+    p_embed.add_argument("images", nargs="+")
+    p_embed.add_argument("--model", required=True,
+                         help="file .onnx của vision encoder")
+    p_embed.add_argument("--preset", required=True,
+                         choices=sorted(PRESETS),
+                         help="họ tiền xử lý của model (mean/std/crop); "
+                              "sai preset làm embedding tệ đi âm thầm "
+                              "nên bắt buộc chọn tường minh")
+    p_embed.add_argument("--out", required=True,
+                         help="file JSON embedding đầu ra (ghi kèm tên "
+                              "preset làm provenance)")
+    p_embed.add_argument("--batch-size", type=int, default=16)
+
+    p_pairs = sub.add_parser(
+        "embed-pairs",
+        help="từ file embedding JSON, liệt kê cặp cosine distance "
+             "<= ngưỡng (chính xác O(n^2), hợp hàng đợi ứng viên; "
+             "quét ngưỡng trước khi tin một ngưỡng — v0.18)")
+    p_pairs.add_argument("embeddings_file")
+    p_pairs.add_argument("--max-distance", type=float, required=True)
+    p_pairs.add_argument("--format", choices=["md", "json"], default="md")
 
     args = parser.parse_args(argv)
 
@@ -473,6 +502,42 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{format_hash(value)}  {path}")
         if len(values) == 2:
             print(f"hamming distance: {hamming(values[0], values[1])}")
+        return 0
+
+    if args.command == "embed":
+        try:
+            embedder = OnnxEmbedder(args.model, args.preset,
+                                    batch_size=args.batch_size)
+            embeddings = embedder.embed_paths(args.images)
+        except (OSError, ValueError, ImportError) as exc:
+            parser.error(str(exc))
+        save_embeddings(args.out, embeddings, model=args.preset)
+        dim = len(next(iter(embeddings.values())))
+        print(f"Đã embedding {len(embeddings)} ảnh "
+              f"({args.preset}, {dim} chiều) -> {args.out}; "
+              f"dùng embed-pairs --max-distance để liệt kê cặp gần.")
+        return 0
+
+    if args.command == "embed-pairs":
+        try:
+            model, embeddings = load_embeddings(args.embeddings_file)
+            pairs = pairs_below_threshold(embeddings, args.max_distance)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        if args.format == "json":
+            print(json.dumps(
+                {"model": model, "max_distance": args.max_distance,
+                 "pairs": [{"a": a, "b": b, "cosine_distance": d}
+                           for a, b, d in pairs]},
+                ensure_ascii=False, indent=2))
+        else:
+            print(f"# Cặp embedding gần (model: {model or 'không ghi'}, "
+                  f"cosine distance <= {args.max_distance:g})\n")
+            print("| a | b | cosine distance |")
+            print("|---|---|---:|")
+            for a, b, d in pairs:
+                print(f"| {a} | {b} | {d:.4f} |")
+            print(f"\n{len(pairs)} cặp / {len(embeddings)} embedding.")
         return 0
 
     threshold = args.threshold

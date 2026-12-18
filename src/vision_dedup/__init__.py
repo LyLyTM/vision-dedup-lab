@@ -43,6 +43,11 @@ from .thresholds import (ImpliedDuplicate, ThresholdCalibration,
                          threshold_at_recall,
                          threshold_calibration_to_markdown,
                          transfer_report)
+from .neural import (PRESETS as NEURAL_PRESETS, OnnxEmbedder,
+                     cosine_distance, cosine_similarity,
+                     load_embeddings, nearest_neighbours,
+                     normalize_vector, pairs_below_threshold,
+                     save_embeddings)
 from .verify import (VerificationFeatures, WindowSupport,
                      color_embedding, embedding_distance,
                      opponent_channels, opponent_embedding,
@@ -52,7 +57,7 @@ from .verify import (VerificationFeatures, WindowSupport,
                      region_embedding, region_embedding_distance,
                      region_gradient_mad, window_support)
 
-__version__ = "0.30.0"
+__version__ = "0.31.0"
 __all__ = [
     "BKTree", "MultiIndex", "UnionFind", "HASHERS", "SEGMENT_WINDOWS",
     "EXTENDED_SEGMENT_WINDOWS", "SEGMENT_LADDERS", "segment_ladder",
@@ -96,5 +101,9 @@ __all__ = [
     "region_color_embedding_distance", "region_color_mad",
     "region_embedding", "region_embedding_distance",
     "region_opponent_embedding_distance",
-    "region_gradient_mad", "window_support", "__version__",
+    "region_gradient_mad", "window_support",
+    "NEURAL_PRESETS", "OnnxEmbedder", "cosine_distance",
+    "cosine_similarity", "load_embeddings", "nearest_neighbours",
+    "normalize_vector", "pairs_below_threshold", "save_embeddings",
+    "__version__",
 ]

@@ -41,6 +41,11 @@ from vision_dedup.verdicts import (calibrate_thresholds,      # noqa: E402
 from vision_dedup.sampling import (stratified_review_sample,  # noqa: E402
                                    weighted_estimates,
                                    weighted_to_markdown)
+from vision_dedup.neural import (PRESETS, OnnxEmbedder,  # noqa: E402
+                                 cosine_distance, cosine_similarity,
+                                 load_embeddings, nearest_neighbours,
+                                 normalize_vector, pairs_below_threshold,
+                                 save_embeddings)
 from vision_dedup.datasets import (CIFAR10_CLASSES,          # noqa: E402
                                    cifar10_class_counts,
                                    cifar10_record_to_gray,
@@ -2978,6 +2983,100 @@ class TestReviewSampling(unittest.TestCase):
                                "--current-threshold", "20"])
             self.assertEqual(rc, 0)
             self.assertIn("IPW", out.getvalue())
+
+
+class NeuralEmbeddingTest(unittest.TestCase):
+    """v0.31: optional CLIP/DINO embeddings next to the hashes."""
+
+    def test_cosine_geometry_and_validation(self):
+        self.assertAlmostEqual(cosine_similarity([1, 0], [1, 0]), 1.0)
+        self.assertAlmostEqual(cosine_distance([1, 0], [0, 1]), 1.0)
+        self.assertAlmostEqual(cosine_distance([1, 0], [-2, 0]), 2.0)
+        # scale invariance: magnitude is not identity
+        self.assertAlmostEqual(cosine_distance([3, 4], [6, 8]), 0.0)
+        unit = normalize_vector([3, 4])
+        self.assertAlmostEqual(sum(v * v for v in unit), 1.0)
+        with self.assertRaises(ValueError):
+            normalize_vector([0, 0])
+        with self.assertRaises(ValueError):
+            cosine_distance([1, 0], [1, 0, 0])
+        with self.assertRaises(ValueError):
+            cosine_distance([float("nan"), 0], [1, 0])
+        with self.assertRaises(ValueError):
+            cosine_distance([], [])
+
+    def test_nearest_neighbours_excludes_self_and_breaks_ties(self):
+        refs = {"a": [1, 0], "b": [0.9, 0.1], "c": [0, 1],
+                "d": [0.9, -0.1]}
+        out = nearest_neighbours({"a": [1, 0]}, refs, k=2)
+        self.assertEqual([rid for rid, _ in out["a"]], ["b", "d"])
+        # b and d are equidistant from a; id order decides
+        self.assertAlmostEqual(out["a"][0][1], out["a"][1][1])
+        out = nearest_neighbours({"q": [1, 0]}, refs, k=1,
+                                 exclude_self=False)
+        self.assertEqual(out["q"][0][0], "a")
+        with self.assertRaises(ValueError):
+            nearest_neighbours({"q": [1, 0]}, {"x": [1, 0, 0]})
+        with self.assertRaises(ValueError):
+            nearest_neighbours({"q": [1, 0]}, refs, k=0)
+
+    def test_pairs_below_threshold_sorted_and_exact(self):
+        emb = {"a": [1, 0], "b": [1, 0.01], "c": [0, 1], "d": [-1, 0]}
+        pairs = pairs_below_threshold(emb, 0.1)
+        self.assertEqual([(a, b) for a, b, _ in pairs], [("a", "b")])
+        pairs = pairs_below_threshold(emb, 2.0)
+        self.assertEqual(len(pairs), 6)
+        self.assertEqual(pairs[-1][:2], ("a", "d"))
+        self.assertAlmostEqual(pairs[-1][2], 2.0)
+        with self.assertRaises(ValueError):
+            pairs_below_threshold(emb, -0.1)
+
+    def test_save_load_roundtrip_and_bare_format(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "emb.json")
+            save_embeddings(path, {"a": [1, 0], "b": [0, 1]},
+                            model="dinov2-small")
+            model, emb = load_embeddings(path)
+            self.assertEqual(model, "dinov2-small")
+            self.assertEqual(emb, {"a": [1.0, 0.0], "b": [0.0, 1.0]})
+            bare = os.path.join(tmp, "bare.json")
+            with open(bare, "w", encoding="utf-8") as fh:
+                json.dump({"x": [0.5, 0.5]}, fh)
+            model, emb = load_embeddings(bare)
+            self.assertIsNone(model)
+            self.assertEqual(emb, {"x": [0.5, 0.5]})
+            bad = os.path.join(tmp, "bad.json")
+            with open(bad, "w", encoding="utf-8") as fh:
+                json.dump({"x": [1, 0], "y": [1, 0, 0]}, fh)
+            with self.assertRaises(ValueError):
+                load_embeddings(bad)
+
+    def test_presets_and_embedder_validation(self):
+        self.assertEqual(set(PRESETS), {"clip-vit-b32", "dinov2-small"})
+        for preset in PRESETS.values():
+            self.assertEqual(len(preset["mean"]), 3)
+            self.assertEqual(len(preset["std"]), 3)
+            self.assertIn(preset["output"], ("image_embeds", "cls"))
+        # unknown preset is refused before any optional import, so
+        # this holds with or without the neural extra installed
+        with self.assertRaises(ValueError):
+            OnnxEmbedder("whatever.onnx", "not-a-model")
+
+    def test_cli_embed_pairs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "emb.json")
+            save_embeddings(path, {"a": [1, 0], "b": [1, 0.01],
+                                   "c": [0, 1]}, model="clip-vit-b32")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli_main(["embed-pairs", path,
+                               "--max-distance", "0.1",
+                               "--format", "json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["model"], "clip-vit-b32")
+            self.assertEqual(len(payload["pairs"]), 1)
+            self.assertEqual(payload["pairs"][0]["a"], "a")
 
 
 if __name__ == "__main__":

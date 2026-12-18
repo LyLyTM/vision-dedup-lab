@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vision-dedup-lab"
-version = "0.30.0"
+version = "0.31.0"
 description = "Perceptual-hash near-duplicate and train/val/test leakage scanner for image datasets (aHash/dHash/pHash + multi-index hashing)."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -13,6 +13,7 @@ dependencies = []
 
 [project.optional-dependencies]
 images = ["Pillow>=9"]   # JPEG/PNG/... support; PGM/PPM works without it
+neural = ["onnxruntime>=1.17", "numpy>=1.26", "Pillow>=9"]  # optional CLIP/DINO ONNX embedder (v0.31); core stays zero-dependency
 
 [project.scripts]
 vision-dedup = "vision_dedup.cli:main"
