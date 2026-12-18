@@ -163,3 +163,40 @@ Multi-index khớp brute force tuyệt đối trên 1.000 truy vấn test × 5.0
 Biến đổi trên 300 ảnh test thật (mẫu cách đều): sáng+25 / tương phản 1,25 / nhiễu σ8 / mờ 3×3 / lượng tử hóa 16 mức / hạ 16 nâng 32 — pHash toàn cục khoảng cách trung bình 0,59/1,01/1,90/0,62/1,57/0,93, recall@8 1,000/1,000/0,997/1,000/1,000/1,000. Crop: tâm 75% toàn cục 22,77 recall@8 0,000, segment 6,24 recall@8 0,933; góc 66% toàn cục 30,45/0,000, segment 7,17/0,783; dải ngang 70% toàn cục 17,87/0,023, segment 0,00/1,000 (thang cửa sổ 0,64 và hợp 0,70×0,88 cùng lượng tử hóa về một biên nguyên ở 32px); crop75+sáng+nhiễu segment 6,47/0,937. False positive giữa ảnh thật khác nhau: segment 1/44.850 cặp ≤8 (khoảng cách segment tối thiểu mỗi ảnh trung bình 13,41), pHash toàn cục 0/299 ảnh có láng giềng ≤8 trong mẫu (tối thiểu trung bình 20,78, min 14).
 
 Nhận xét: thang 3,58% ở r≤8 khớp thang 3,3% của Barz & Denzler nhưng thành phần khác nhau — r≤6 là vùng độ chính xác cao (1,85% ảnh test), phần 6<distance≤8 đã lẫn ~1/4 cặp khác nhãn theo đồng thuận láng giềng gần nhất. aHash không dùng được cho ảnh 32×32. Segment hash giữ được ưu thế chống crop trên ảnh thật nhưng recall thấp hơn hẳn ảnh tổng hợp (0,78–0,93 so với 1,000) vì cửa sổ lượng tử hóa thô ở độ phân giải nhỏ.
+
+## 7. Tìm kiếm hai giai đoạn cross-split trên CIFAR-10 (v0.8)
+
+Sinh bởi `benchmarks/bench_twostage_cifar10.py <cifar-10-batches-bin>` (toàn bộ 50.000 train + 10.000 test; tổng 612 giây trên máy đo). Giai đoạn 1: ứng viên pHash toàn cục test→train bán kính ≤12 qua multi-index chính xác. Giai đoạn 2: segment hash tính lười chỉ cho ảnh trong cặp ứng viên, giữ cặp khoảng cách segment ≤ ngưỡng. pHash toàn cục 700 µs/ảnh (42,0 giây/60k); segment 24,5 ms/ảnh.
+
+Chi phí: 6.917 cặp ứng viên, 2.915,4 lần tính khoảng cách/truy vấn ở giai đoạn 1 (brute force 50.000). Chỉ 3.191 test + 5.215 train = 8.406/60.000 ảnh (14,0%) cần segment hash, tốn 206,0 giây; segment-hash toàn bộ ước tính ~1.471 giây. Lượt đối chiếu thủ công trong benchmark tái tạo đúng kết quả `two_stage_search` (assert).
+
+Cặp ứng viên theo dải khoảng cách toàn cục, và phần kiểm chứng segment ≤8 giữ lại:
+
+| Toàn cục | Cặp | Segment ≤8 giữ | Cùng nhãn (tất cả → giữ) | MAD trung vị (tất cả → giữ) |
+|---|---|---|---|---|
+| 0–6 | 246 | 246 (100,0%) | 0,984 → 0,984 | 18,6 → 18,6 |
+| 7–8 | 259 | 259 (100,0%) | 0,811 → 0,811 | 31,9 → 31,9 |
+| 9–10 | 1.063 | 527 (49,6%) | 0,587 → 0,742 | 48,3 → 39,1 |
+| 11–12 | 5.349 | 849 (15,9%) | 0,404 → 0,708 | 54,4 → 42,6 |
+
+Ngưỡng toàn cục đơn độc so với hai giai đoạn (MAD<15 = tỉ lệ cặp lệch pixel trung bình dưới 15/255):
+
+| Cách quét | Cặp | Ảnh test chạm | Cùng nhãn | MAD trung vị | MAD<15 |
+|---|---|---|---|---|---|
+| Toàn cục ≤6 | 246 | 185 (1,85%) | 0,984 | 18,6 | 0,289 |
+| Toàn cục ≤8 | 505 | 358 (3,58%) | 0,895 | 23,1 | 0,206 |
+| Toàn cục ≤10 | 1.568 | 951 (9,51%) | 0,686 | 41,4 | 0,080 |
+| Toàn cục ≤12 | 6.917 | 3.191 (31,91%) | 0,468 | 52,5 | 0,021 |
+| Hai giai đoạn segment ≤4 | 621 | 345 (3,45%) | 0,979 | 21,9 | 0,201 |
+| Hai giai đoạn segment ≤6 | 995 | 527 (5,27%) | 0,920 | 26,5 | 0,136 |
+| Hai giai đoạn segment ≤8 | 1.881 | 940 (9,40%) | 0,768 | 37,2 | 0,074 |
+| Được cứu (toàn cục 9–12, segment ≤8) | 1.376 | 726 (7,26%) | 0,721 | 41,4 | 0,026 |
+| Biên bị loại (toàn cục 9–12, segment >8) | 5.036 | 2.791 (27,91%) | 0,356 | 56,1 | 0,001 |
+
+Cặp được cứu chạm 582 ảnh test mà toàn cục ≤8 không bao giờ chạm. Vì thang cửa sổ chứa toàn khung, khoảng cách segment không bao giờ lớn hơn khoảng cách toàn cục: kiểm chứng không loại cặp nào đã trong ngưỡng toàn cục, giá trị của nó nằm ở vùng biên 9–12 và ở việc dùng ngưỡng segment chặt (4) thay cho ngưỡng toàn cục lỏng (8).
+
+Giới hạn cấu trúc, đo bằng segment-first chính xác trên tập con 1.000 test × 5.000 train (index mọi hash cửa sổ; khớp brute force trên lát 100×500, assert trong benchmark): segment-first ở ngưỡng 8 cho 321 cặp chạm 177/1.000 ảnh test, cùng nhãn 0,445, MAD trung vị 54,0 — phần lớn là va chạm cửa sổ ở 32×32, không phải trùng lặp. Hai giai đoạn trên cùng tập con cho 7 cặp; 314/321 cặp segment-first nằm ngoài bán kính ứng viên 12 (khoảng cách toàn cục trung vị 28, 252/314 lớn hơn 20; cùng nhãn 0,436). Ngoại suy tuyến tính theo số cặp, segment-first ngưỡng 8 trên toàn bộ cross-split sẽ cho cỡ chục nghìn cặp, áp đảo bởi dương tính giả.
+
+Cùng giới hạn đó trên biến đổi trồng vào 300 ảnh test thật: biến đổi quang học (sáng/tương phản/nhiễu/mờ/lượng tử hóa/hạ-nâng độ phân giải) segment ≤8 đạt 1,000 và giai đoạn 1 không bỏ lỡ cặp nào; crop thì ngược lại — crop tâm 75% segment ≤8 đạt 0,933 nhưng 272/280 cặp đó có khoảng cách toàn cục >12, crop góc 66% bỏ lỡ 235/235, dải ngang 70% bỏ lỡ 257/300, crop75+sáng+nhiễu bỏ lỡ 276/281.
+
+Nhận xét: hai giai đoạn là kiến trúc đúng cho rò rỉ gần trùng cùng khung — ngưỡng segment 4 chạm 3,45% ảnh test (thang 3,3% của Barz & Denzler) với cùng nhãn 0,979, trong khi chỉ segment-hash 14,0% dataset. Rò rỉ do crop thật nằm ngoài tầm của mọi bán kính ứng viên khả dụng, và segment-first ở ngưỡng 8 ngập dương tính giả ở độ phân giải nhỏ; hướng tiếp theo là segment-first với ngưỡng chặt hơn hoặc kiểm chứng theo vùng, không phải nới bán kính ứng viên.

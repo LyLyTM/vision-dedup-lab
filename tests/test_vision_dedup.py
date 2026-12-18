@@ -22,6 +22,8 @@ from vision_dedup.datasets import (CIFAR10_CLASSES,          # noqa: E402
                                    cifar10_class_counts,
                                    cifar10_record_to_gray,
                                    iter_cifar10_binary)
+from vision_dedup.twostage import (segment_index_search,     # noqa: E402
+                                   two_stage_search)
 
 
 class TestHashes(unittest.TestCase):
@@ -560,6 +562,116 @@ class TestCifar10BinaryReader(unittest.TestCase):
         self.assertEqual(counts["train"][4], 1)
         self.assertEqual(counts["test"][9], 1)
         self.assertEqual(sum(counts["train"]), 3)
+
+
+class TestTwoStage(unittest.TestCase):
+    def test_lazy_providers_only_for_candidate_images(self):
+        img, far_q, far_r = make_image(21), make_image(22), make_image(23)
+        moved = brightness(img, 25)
+        queries = {"q": phash(img), "q_far": phash(far_q)}
+        refs = {"r": phash(moved), "r_far": phash(far_r)}
+        # Precondition: only q/r are within the candidate radius.
+        for qid, qh in queries.items():
+            for rid, rh in refs.items():
+                if (qid, rid) != ("q", "r"):
+                    self.assertGreater(hamming(qh, rh), 12, (qid, rid))
+        images = {"q": img, "q_far": far_q, "r": moved, "r_far": far_r}
+        calls = []
+
+        def provider(item_id):
+            calls.append(item_id)
+            return segment_hashes(images[item_id])
+
+        result = two_stage_search(queries, refs, provider, provider,
+                                  candidate_radius=12, segment_threshold=8)
+        self.assertEqual([(m.query_id, m.reference_id)
+                          for m in result.matches], [("q", "r")])
+        self.assertEqual(result.candidate_pairs, 1)
+        self.assertEqual(sorted(calls), ["q", "r"])  # far images untouched
+        self.assertEqual(result.segment_hashed_queries, 1)
+        self.assertEqual(result.segment_hashed_references, 1)
+        match = result.matches[0]
+        self.assertLessEqual(match.segment_distance,
+                             match.global_distance)
+
+    def test_margin_pairs_kept_only_when_a_window_matches(self):
+        # Both references sit at global distance 10 (inside candidate
+        # radius 12, outside segment threshold 8). One has a window
+        # 3 bits from a query window (reframed duplicate signature),
+        # the other has no close window (hash collision) and must be
+        # rejected by stage 2.
+        query_hash = 0
+        ref_hash = (1 << 10) - 1  # 10 bits set
+        queries = {"q": query_hash}
+        refs = {"crop_like": ref_hash, "collision": ref_hash}
+        q_segments = {"q": (query_hash, 0)}
+        r_segments = {"crop_like": (ref_hash, 0b111),
+                      "collision": (ref_hash, ref_hash)}
+        result = two_stage_search(
+            queries, refs,
+            lambda i: q_segments[i], lambda i: r_segments[i],
+            candidate_radius=12, segment_threshold=8)
+        self.assertEqual(result.candidate_pairs, 2)
+        self.assertEqual([(m.reference_id, m.global_distance,
+                           m.segment_distance) for m in result.matches],
+                         [("crop_like", 10, 3)])
+
+    def test_hard_crop_missed_by_stage1_found_by_segment_index(self):
+        # The documented hard limit: a centre crop moves the global
+        # pHash beyond any usable candidate radius, so stage 1 never
+        # proposes the pair; indexing segment windows directly finds it.
+        img = make_image(31)
+        cropped = CROP_TRANSFORMS["center_crop66"](img, 1)
+        self.assertGreater(hamming(phash(img), phash(cropped)), 12)
+        calls = []
+        result = two_stage_search(
+            {"q": phash(cropped)}, {"r": phash(img)},
+            lambda i: calls.append(i) or segment_hashes(cropped),
+            lambda i: calls.append(i) or segment_hashes(img),
+            candidate_radius=12, segment_threshold=8)
+        self.assertEqual(result.matches, ())
+        self.assertEqual(calls, [])
+        found = segment_index_search(
+            {"q": segment_hashes(cropped)}, {"r": segment_hashes(img)},
+            segment_threshold=8)
+        self.assertEqual(len(found), 1)
+        self.assertLessEqual(found[0].segment_distance, 8)
+        self.assertGreater(found[0].global_distance, 12)
+
+    def test_segment_index_matches_brute_force(self):
+        rng = random.Random(20261218)
+        refs = {f"r{i}": tuple(rng.getrandbits(64) for _ in range(5))
+                for i in range(40)}
+        queries = {}
+        for i in range(30):
+            if i % 3 == 0:  # plant a near copy of a reference window
+                base = list(refs[f"r{i}"])
+                base[2] ^= 0b101  # flip 2 bits in one window
+                queries[f"q{i}"] = tuple(base)
+            else:
+                queries[f"q{i}"] = tuple(rng.getrandbits(64)
+                                         for _ in range(5))
+        found = {(m.query_id, m.reference_id): m.segment_distance
+                 for m in segment_index_search(queries, refs, 6)}
+        brute = {}
+        for qid, qseg in queries.items():
+            for rid, rseg in refs.items():
+                d = segment_distance(qseg, rseg)
+                if d <= 6:
+                    brute[(qid, rid)] = d
+        self.assertEqual(found, brute)
+        self.assertTrue(brute)  # planted pairs really are there
+
+    def test_validation_and_empty_inputs(self):
+        with self.assertRaises(ValueError):
+            two_stage_search({}, {}, lambda i: (), lambda i: (),
+                             candidate_radius=-1)
+        with self.assertRaises(ValueError):
+            segment_index_search({}, {}, segment_threshold=-1)
+        result = two_stage_search({}, {}, lambda i: (), lambda i: ())
+        self.assertEqual(result.matches, ())
+        self.assertEqual(result.candidate_pairs, 0)
+        self.assertEqual(segment_index_search({}, {}), ())
 
 
 if __name__ == "__main__":
