@@ -2,7 +2,7 @@
 
 **Tìm ảnh trùng / gần trùng và rò rỉ train–val–test trong dataset thị giác máy tính** bằng perceptual hash (aHash / dHash / pHash / **segment hash chống crop**) kết hợp **multi-index hashing** — tìm kiếm chính xác trong không gian Hamming mà không cần so sánh mọi cặp ảnh.
 
-> **English summary:** A zero-dependency Python tool that finds exact/near-duplicate images and train/val/test leakage in image datasets. It implements aHash, dHash and pHash from scratch, and searches 64-bit hashes with multi-index hashing (Norouzi et al., TPAMI 2014) instead of O(n²) pairwise comparison — measured ~119× fewer Hamming-distance evaluations than brute force at n=22,000, with results verified identical to brute force. v0.2 adds crop-resistant segment hashing (window pHash ladder, min-over-window-pairs distance): centre/corner crops that move the global pHash 23–34 bits (recall 0) are caught at threshold 8. v0.3 adds an incremental hash cache (JSON, keyed by path+size+mtime). v0.4 adds edge strips (full-width/full-height bands, 35 windows total): wide/tall aspect-ratio crops and edge-flush crops, previously recall 0.05–0.65, now reach recall 1.000 at threshold 8 on the synthetic benchmark, at a measured false-positive cost of 0.0034; the cache amortises the hashing cost (60-image re-scan 19.8 s cold → 0.58 s warm). v0.5 adds an evidence trail: instead of a bare similarity score, each segment-mode pair explains *how* it matches — same frame, crop of the other (with the crop rectangle recovered by window composition), or shared sub-region — measured at 0.90–1.00 relation accuracy and 0.85–0.95 crop-rectangle IoU on transformation chains, with no relation claimed for unrelated pairs. v0.6 makes hashing ~8.7x faster with bit-for-bit identical hashes (low-frequency-only DCT, in-place window resize, int.bit_count). v0.7 benchmarks on real data: a full CIFAR-10 leakage scan (60,000 images, binary-release reader included) flags 3.58% of test images at pHash radius 8 — close to the 3.3% near-duplicate rate Barz & Denzler (2020) verified manually with CNN features — with same-label rate 0.895 (0.984 at radius 6), while aHash collapses on 32x32 photos (740,908 cross pairs at radius 8, same-label 0.295) and no exact pixel duplicate exists anywhere in the dataset. v0.8 adds a two-stage cross-split search (global pHash candidates at radius 12, segment hashes computed lazily only for the 14.0% of images in a candidate pair): segment verification at threshold 4 touches 3.45% of CIFAR-10 test at same-label 0.979, vs 3.58% at 0.895 for global radius 8 alone, while exact segment-first search on a subset shows threshold-8 window matching floods false positives at 32x32 (same-label 0.445) and hard crops (global distance 18-30) are structurally invisible to stage 1. Ships with a CLI (Markdown/JSON reports, CI-friendly exit code), unit tests, a reproducible synthetic benchmark, and a demo.
+> **English summary:** A zero-dependency Python tool that finds exact/near-duplicate images and train/val/test leakage in image datasets. It implements aHash, dHash and pHash from scratch, and searches 64-bit hashes with multi-index hashing (Norouzi et al., TPAMI 2014) instead of O(n²) pairwise comparison — measured ~119× fewer Hamming-distance evaluations than brute force at n=22,000, with results verified identical to brute force. v0.2 adds crop-resistant segment hashing (window pHash ladder, min-over-window-pairs distance): centre/corner crops that move the global pHash 23–34 bits (recall 0) are caught at threshold 8. v0.3 adds an incremental hash cache (JSON, keyed by path+size+mtime). v0.4 adds edge strips (full-width/full-height bands, 35 windows total): wide/tall aspect-ratio crops and edge-flush crops, previously recall 0.05–0.65, now reach recall 1.000 at threshold 8 on the synthetic benchmark, at a measured false-positive cost of 0.0034; the cache amortises the hashing cost (60-image re-scan 19.8 s cold → 0.58 s warm). v0.5 adds an evidence trail: instead of a bare similarity score, each segment-mode pair explains *how* it matches — same frame, crop of the other (with the crop rectangle recovered by window composition), or shared sub-region — measured at 0.90–1.00 relation accuracy and 0.85–0.95 crop-rectangle IoU on transformation chains, with no relation claimed for unrelated pairs. v0.6 makes hashing ~8.7x faster with bit-for-bit identical hashes (low-frequency-only DCT, in-place window resize, int.bit_count). v0.7 benchmarks on real data: a full CIFAR-10 leakage scan (60,000 images, binary-release reader included) flags 3.58% of test images at pHash radius 8 — close to the 3.3% near-duplicate rate Barz & Denzler (2020) verified manually with CNN features — with same-label rate 0.895 (0.984 at radius 6), while aHash collapses on 32x32 photos (740,908 cross pairs at radius 8, same-label 0.295) and no exact pixel duplicate exists anywhere in the dataset. v0.8 adds a two-stage cross-split search (global pHash candidates at radius 12, segment hashes computed lazily only for the 14.0% of images in a candidate pair): segment verification at threshold 4 touches 3.45% of CIFAR-10 test at same-label 0.979, vs 3.58% at 0.895 for global radius 8 alone, while exact segment-first search on a subset shows threshold-8 window matching floods false positives at 32x32 (same-label 0.445) and hard crops (global distance 18-30) are structurally invisible to stage 1. v0.9 attacks the crop-leakage route head-on: segment-first search with winning-window reporting (`segment_match_search`) plus region verification -- comparing the actual pixels of the winning window pair, with a mean-normalized MAD variant that is brightness-invariant. On an exact 1,000 x 10,000 CIFAR-10 subset, tighter segment thresholds buy precision with crop recall (<=2: same-label 1.000 but planted-crop recall 0.02-0.06), while segment <=8 + normalized region MAD <=15 cuts the 701-pair flood to 79 pairs (same-label 0.696) and keeps 0.75-0.80 of planted crops -- raw MAD verification collapses to 0.143 on crop+brightness+noise, exactly the photometric difference pHash itself ignores. Ships with a CLI (Markdown/JSON reports, CI-friendly exit code), unit tests, a reproducible synthetic benchmark, and a demo.
 
 ## Vì sao cần?
 
@@ -162,6 +162,40 @@ print(len(result.matches), "cặp đã kiểm chứng;",
 ```
 
 
+## v0.9 — Segment-first cho rò rỉ do crop: ngưỡng chặt + kiểm chứng theo vùng
+
+Hai giai đoạn (v0.8) không thấy crop cứng vì pHash toàn cục đi xa 18–30 bit. Đường duy nhất tới rò rỉ do crop là index thẳng biểu diễn segment (segment-first), nhưng ở ngưỡng 8 nó ngập dương tính giả. v0.9 thêm `segment_match_search` — segment-first chính xác kèm cặp cửa sổ thắng (tie-breaking xác định, khớp brute force trong test) — và kiểm chứng theo vùng: cặp cửa sổ thắng khẳng định hai vùng đóng khung cùng nội dung, nên so pixel thật của hai cửa sổ (`region_mad`, resize 16×16), gồm biến thể `normalize=True` (nMAD, trừ trung bình từng cửa sổ) bất biến độ sáng.
+
+Đo trên tập con chính xác CIFAR-10 1.000 test × 10.000 train (`benchmarks/bench_segment_first_cifar10.py <cifar-10-batches-bin>`, ~9 phút; chi tiết ở [`docs/benchmark-results.md`](docs/benchmark-results.md) mục 8):
+
+| Cách quét | Cặp | Ảnh test chạm | Cùng nhãn | Recall crop trồng* |
+|---|---|---|---|---|
+| Segment ≤2 | 13 | 11 (1,10%) | 1,000 | 0,02–0,06 |
+| Segment ≤4 | 29 | 20 (2,00%) | 0,862 | 0,17–0,26 |
+| Segment ≤6 | 101 | 55 (5,50%) | 0,653 | 0,49–0,64 |
+| Segment ≤8 | 701 | 284 (28,40%) | 0,455 | 0,78–0,93 |
+| Segment ≤8 + MAD ≤20 | 51 | 33 (3,30%) | 0,647 | 0,78–0,92 (crop+sáng+nhiễu: **0,143**) |
+| **Segment ≤8 + nMAD ≤15** | **79** | **35 (3,50%)** | **0,696** | **0,75–0,80** (crop+sáng+nhiễu: 0,743) |
+| Segment ≤6 + nMAD ≤15 | 32 | 21 (2,10%) | 0,750 | — |
+
+\* Crop tâm 75% / góc 66% / dải ngang 70% trồng vào 300 ảnh test thật.
+
+- **Ngưỡng chặt mua độ chính xác bằng recall crop**: ≤2 cùng nhãn 1,000 nhưng recall crop chỉ 0,02–0,06 — vô dụng cho đúng việc segment-first sinh ra để làm. Ngoại suy toàn bộ cross-split 10k×50k: ngưỡng 8 cho ~35.000 cặp, áp đảo bởi va chạm cửa sổ.
+- **MAD thô sụp trước độ sáng**: bản sao sáng hơn 20 mức có MAD trung vị đúng 20,1, nên kiểm chứng MAD ≤20 giữ 0,920 crop tâm thuần nhưng chỉ 0,143 crop+sáng+nhiễu. nMAD trừ trung bình sửa đúng điểm này (sáng+nhiễu không crop: nMAD trung vị 3,1) và cắt lũ cặp 701 → 79.
+- **Chi phí thật**: segment-hash 11.000 ảnh 265 giây; tìm kiếm chính xác trên 350.000 cửa sổ tốn 150,9 triệu lần tính khoảng cách (ít hơn brute force cặp cửa sổ 81 lần nhưng vẫn 152 giây) — segment-first là quét ngoại tuyến, không phải mặc định.
+- Kết luận: không điểm vận hành nào ở 32×32 cho cả recall crop cao lẫn độ chính xác cao. Kiến trúc đúng: hai giai đoạn cho rò rỉ cùng khung; segment-first + nMAD làm bộ sinh ứng viên crop cho tầng kiểm chứng mạnh hơn (embedding/kiểm tra tay).
+
+```python
+from vision_dedup import segment_match_search, verify_segment_matches
+
+result = segment_match_search(query_segments, reference_segments,
+                              segment_threshold=8)
+kept = verify_segment_matches(result.matches, query_image_provider,
+                              reference_image_provider,
+                              mad_threshold=15.0, normalize=True)
+```
+
+
 ## Cài đặt & dùng
 
 Không phụ thuộc thư viện ngoài cho PGM/PPM; cài thêm Pillow để đọc JPEG/PNG/…:
@@ -209,14 +243,15 @@ PYTHONPATH=src python3 examples_demo.py
 ## Kiểm chứng
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests   # 46 test
+PYTHONPATH=src python3 -m unittest discover -s tests   # 53 test
 PYTHONPATH=src python3 benchmarks/bench.py             # sinh lại docs/benchmark-results.md
 python3 benchmarks/bench_hash_speed.py                 # v0.6 vs trước-v0.6, tự assert hash giống hệt
 python3 benchmarks/bench_cifar10.py <cifar-10-batches-bin>  # v0.7 quét rò rỉ CIFAR-10 thật (~4 phút)
 python3 benchmarks/bench_twostage_cifar10.py <cifar-10-batches-bin>  # v0.8 hai giai đoạn (~10 phút)
+python3 benchmarks/bench_segment_first_cifar10.py <cifar-10-batches-bin>  # v0.9 segment-first + kiểm chứng vùng (~9 phút)
 ```
 
-Test bao gồm: tìm kiếm hai giai đoạn (provider lười chỉ gọi cho ảnh trong cặp ứng viên, cặp biên toàn cục 9–12 chỉ giữ khi có cửa sổ khớp, crop cứng bị giai đoạn 1 bỏ lỡ nhưng segment-index bắt được, segment-index khớp brute force), reader CIFAR-10 binary (trọng số luma từng kênh, split/index/nhãn/raw bytes, file cắt cụt/thiếu bị từ chối, histogram nhãn), tối ưu tốc độ v0.6 không đổi hash (DCT khối thấp vs DCT đầy đủ, segment tại chỗ vs crop-rồi-hash, Hamming/`segment_distance` vs reference, ảnh rỗng bị từ chối), evidence trail khớp biến đổi thật (cùng khung/crop tâm/crop wide/cả hai reframe/không liên quan, khung crop trong một thang, CLI `explain`, evidence trong báo cáo scan), tính đúng của cả ba hash, segment hash bắt được crop tâm/góc/wide/tall/sát cạnh mà pHash toàn cục bỏ sót (kể cả quét rò rỉ ảnh bị crop lọt split), multi-index và BK-tree khớp brute force ở nhiều bán kính (kể cả bán kính lớn rơi về quét tuyến tính), phát hiện rò rỉ + file hỏng khi quét, cache tăng dần (dùng lại toàn bộ, file đổi/xóa, cache hỏng/khác method/thang cửa sổ cũ), và mã thoát CI.
+Test bao gồm: segment-first kèm cửa sổ thắng (khớp brute force kể cả tie-breaking, region MAD/nMAD bất biến độ sáng, kiểm chứng giữ crop loại va chạm, provider lười), tìm kiếm hai giai đoạn (provider lười chỉ gọi cho ảnh trong cặp ứng viên, cặp biên toàn cục 9–12 chỉ giữ khi có cửa sổ khớp, crop cứng bị giai đoạn 1 bỏ lỡ nhưng segment-index bắt được, segment-index khớp brute force), reader CIFAR-10 binary (trọng số luma từng kênh, split/index/nhãn/raw bytes, file cắt cụt/thiếu bị từ chối, histogram nhãn), tối ưu tốc độ v0.6 không đổi hash (DCT khối thấp vs DCT đầy đủ, segment tại chỗ vs crop-rồi-hash, Hamming/`segment_distance` vs reference, ảnh rỗng bị từ chối), evidence trail khớp biến đổi thật (cùng khung/crop tâm/crop wide/cả hai reframe/không liên quan, khung crop trong một thang, CLI `explain`, evidence trong báo cáo scan), tính đúng của cả ba hash, segment hash bắt được crop tâm/góc/wide/tall/sát cạnh mà pHash toàn cục bỏ sót (kể cả quét rò rỉ ảnh bị crop lọt split), multi-index và BK-tree khớp brute force ở nhiều bán kính (kể cả bán kính lớn rơi về quét tuyến tính), phát hiện rò rỉ + file hỏng khi quét, cache tăng dần (dùng lại toàn bộ, file đổi/xóa, cache hỏng/khác method/thang cửa sổ cũ), và mã thoát CI.
 
 ## Cấu trúc
 
@@ -227,7 +262,7 @@ src/vision_dedup/
   evidence.py evidence trail: suy luận quan hệ + khung crop bằng phép hợp cửa sổ
   scan.py     quét dataset, gom cụm trùng, phát hiện rò rỉ split, báo cáo MD/JSON
   datasets.py reader CIFAR-10 binary (stream record, luma ITU-R 601-2)
-  twostage.py tìm kiếm hai giai đoạn (ứng viên toàn cục + kiểm chứng segment lười) và segment-index chính xác
+  twostage.py tìm kiếm hai giai đoạn, segment-first kèm cửa sổ thắng và kiểm chứng MAD/nMAD theo vùng
   cli.py      giao diện dòng lệnh
 benchmarks/   ảnh tổng hợp xác định theo seed + benchmark độ bền/tốc độ
 tests/        unit test
@@ -244,7 +279,8 @@ docs/         kết quả benchmark sinh tự động
 - [x] Tối ưu tốc độ hash (DCT khối tần số thấp, resize tại chỗ, `bit_count`) — xong ở v0.6, nhanh ~8,7×, hash giống hệt
 - [x] Benchmark trên dataset thật công khai — xong ở v0.7 (CIFAR-10, xem mục trên)
 - [x] Tìm kiếm hai giai đoạn cross-split (ứng viên toàn cục + kiểm chứng segment lười) — xong ở v0.8
-- [ ] Segment-first cho rò rỉ do crop với ngưỡng chặt hơn 8 (đo ở v0.8: ngưỡng 8 ngập dương tính giả ở 32×32), hoặc kiểm chứng cửa sổ bằng evidence/MAD theo vùng
+- [x] Segment-first cho rò rỉ do crop với ngưỡng chặt hơn 8 + kiểm chứng cửa sổ bằng MAD/nMAD theo vùng — xong ở v0.9
+- [ ] Tầng kiểm chứng mạnh hơn cho ứng viên crop của segment-first (embedding nhẹ đối chiếu, hoặc nMAD đa thang)
 
 ## Giấy phép
 

@@ -22,8 +22,10 @@ from vision_dedup.datasets import (CIFAR10_CLASSES,          # noqa: E402
                                    cifar10_class_counts,
                                    cifar10_record_to_gray,
                                    iter_cifar10_binary)
-from vision_dedup.twostage import (segment_index_search,     # noqa: E402
-                                   two_stage_search)
+from vision_dedup.twostage import (SegmentMatch, region_mad,  # noqa: E402
+                                   segment_index_search,
+                                   segment_match_search, two_stage_search,
+                                   verify_segment_matches)
 
 
 class TestHashes(unittest.TestCase):
@@ -672,6 +674,124 @@ class TestTwoStage(unittest.TestCase):
         self.assertEqual(result.matches, ())
         self.assertEqual(result.candidate_pairs, 0)
         self.assertEqual(segment_index_search({}, {}), ())
+
+
+class TestSegmentFirst(unittest.TestCase):
+    """v0.9: segment-first with winning windows + region verification."""
+
+    def test_match_search_matches_brute_force_with_windows(self):
+        rng = random.Random(20261219)
+        refs = {f"r{i}": tuple(rng.getrandbits(64) for _ in range(6))
+                for i in range(40)}
+        queries = {}
+        for i in range(30):
+            if i % 3 == 0:  # plant a near copy of a reference window
+                base = list(refs[f"r{i}"])
+                base[4] ^= 0b101  # flip 2 bits in window 4
+                queries[f"q{i}"] = tuple(base)
+            else:
+                queries[f"q{i}"] = tuple(rng.getrandbits(64)
+                                         for _ in range(6))
+        result = segment_match_search(queries, refs, segment_threshold=6)
+        brute = {}
+        for qid, qseg in queries.items():
+            for rid, rseg in refs.items():
+                cand = min((hamming(q, r), qi, ri)
+                           for qi, q in enumerate(qseg)
+                           for ri, r in enumerate(rseg))
+                if cand[0] <= 6:
+                    brute[(qid, rid)] = cand
+        found = {(m.query_id, m.reference_id):
+                 (m.segment_distance, m.query_window, m.reference_window)
+                 for m in result.matches}
+        self.assertEqual(found, brute)
+        self.assertTrue(brute)  # planted pairs really are there
+        self.assertEqual(result.indexed_windows, 40 * 6)
+        for m in result.matches:
+            self.assertEqual(
+                m.global_distance,
+                hamming(queries[m.query_id][0], refs[m.reference_id][0]))
+            self.assertEqual(
+                m.segment_distance,
+                hamming(queries[m.query_id][m.query_window],
+                        refs[m.reference_id][m.reference_window]))
+
+    def test_tie_breaking_is_deterministic(self):
+        # Two window pairs at the same distance: smallest query window,
+        # then smallest reference window, must win regardless of the
+        # order the index returns candidates in.
+        query = {"q": (0, 0b11, 0b11)}
+        ref = {"r": (0b11, 0b11, 0)}
+        (match,) = segment_match_search(query, ref, 2).matches
+        self.assertEqual(match.segment_distance, 0)
+        self.assertEqual((match.query_window, match.reference_window),
+                         (0, 2))
+
+    def test_region_mad_identical_and_unrelated(self):
+        img = make_image(41)
+        other = make_image(42)
+        self.assertEqual(region_mad(img, 0, img, 0), 0.0)
+        self.assertEqual(region_mad(img, 3, img, 3), 0.0)
+        self.assertGreater(region_mad(img, 0, other, 0), 15.0)
+        # A crop of the image vs the matching ladder window of the
+        # original: same content, so MAD stays small even though the
+        # frames differ.
+        cropped = crop_frac(img, 0.11, 0.11, 0.89, 0.89)
+        self.assertLess(region_mad(cropped, 0, img, 2), 12.0)
+
+    def test_region_mad_normalize_ignores_brightness(self):
+        img = make_image(44)
+        brighter = brightness(img, 20)
+        # Raw MAD is saturated by the +20 shift alone; the normalized
+        # variant sees through it (clipping at 255 leaves a residue).
+        self.assertGreater(region_mad(brighter, 0, img, 0), 15.0)
+        self.assertLess(
+            region_mad(brighter, 0, img, 0, normalize=True), 5.0)
+        self.assertEqual(
+            region_mad(img, 0, img, 0, normalize=True), 0.0)
+
+    def test_region_mad_validation(self):
+        img = make_image(43)
+        with self.assertRaises(ValueError):
+            region_mad(img, -1, img, 0)
+        with self.assertRaises(ValueError):
+            region_mad(img, 0, img, len(SEGMENT_WINDOWS))
+        with self.assertRaises(ValueError):
+            region_mad(img, 0, img, 0, size=0)
+
+    def test_verify_keeps_crop_rejects_collision(self):
+        img = make_image(51)
+        cropped = CROP_TRANSFORMS["center_crop66"](img, 1)
+        unrelated = make_image(52)
+        queries = {"crop": segment_hashes(cropped),
+                   "other": segment_hashes(unrelated)}
+        refs = {"orig": segment_hashes(img)}
+        result = segment_match_search(queries, refs, segment_threshold=64)
+        self.assertEqual(len(result.matches), 2)
+        decoded = []
+
+        def q_provider(item_id):
+            decoded.append(item_id)
+            return {"crop": cropped, "other": unrelated}[item_id]
+
+        kept = verify_segment_matches(
+            result.matches, q_provider, lambda i: img, mad_threshold=20.0)
+        self.assertEqual([v.match.query_id for v in kept], ["crop"])
+        self.assertLessEqual(kept[0].region_mad, 20.0)
+        # Providers are lazy + cached: each query decoded at most once.
+        self.assertEqual(sorted(decoded), ["crop", "other"])
+
+    def test_verify_validation_and_empty(self):
+        with self.assertRaises(ValueError):
+            verify_segment_matches((), lambda i: [], lambda i: [],
+                                   mad_threshold=-1)
+        self.assertEqual(
+            verify_segment_matches((), lambda i: [], lambda i: []), ())
+        with self.assertRaises(ValueError):
+            segment_match_search({}, {}, segment_threshold=-1)
+        empty = segment_match_search({}, {})
+        self.assertEqual(empty.matches, ())
+        self.assertEqual(empty.indexed_windows, 0)
 
 
 if __name__ == "__main__":

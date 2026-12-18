@@ -200,3 +200,42 @@ Giới hạn cấu trúc, đo bằng segment-first chính xác trên tập con 1
 Cùng giới hạn đó trên biến đổi trồng vào 300 ảnh test thật: biến đổi quang học (sáng/tương phản/nhiễu/mờ/lượng tử hóa/hạ-nâng độ phân giải) segment ≤8 đạt 1,000 và giai đoạn 1 không bỏ lỡ cặp nào; crop thì ngược lại — crop tâm 75% segment ≤8 đạt 0,933 nhưng 272/280 cặp đó có khoảng cách toàn cục >12, crop góc 66% bỏ lỡ 235/235, dải ngang 70% bỏ lỡ 257/300, crop75+sáng+nhiễu bỏ lỡ 276/281.
 
 Nhận xét: hai giai đoạn là kiến trúc đúng cho rò rỉ gần trùng cùng khung — ngưỡng segment 4 chạm 3,45% ảnh test (thang 3,3% của Barz & Denzler) với cùng nhãn 0,979, trong khi chỉ segment-hash 14,0% dataset. Rò rỉ do crop thật nằm ngoài tầm của mọi bán kính ứng viên khả dụng, và segment-first ở ngưỡng 8 ngập dương tính giả ở độ phân giải nhỏ; hướng tiếp theo là segment-first với ngưỡng chặt hơn hoặc kiểm chứng theo vùng, không phải nới bán kính ứng viên.
+
+## 8. Segment-first cho rò rỉ do crop: ngưỡng chặt + kiểm chứng theo vùng (v0.9)
+
+Sinh bởi `benchmarks/bench_segment_first_cifar10.py <cifar-10-batches-bin>` (tập con chính xác: mỗi 10 ảnh test lấy 1 × mỗi 5 ảnh train lấy 1 = 1.000 × 10.000; tổng 524 giây trên máy đo). Index toàn bộ 350.000 hash cửa sổ phía train vào multi-index, tìm chính xác mọi cặp khoảng cách segment ≤8 kèm cặp cửa sổ thắng (`segment_match_search`, khớp brute force kể cả tie-breaking trong test), rồi suy ra các ngưỡng chặt hơn từ cùng một lượt chạy. Segment-hash 11.000 ảnh tốn 265 giây (24,1 ms/ảnh); tìm kiếm 152 giây với 150,9 triệu lần tính khoảng cách chính xác — ít hơn brute force cặp cửa sổ (12,25 tỷ) 81 lần, nhưng vẫn đắt: ở bán kính 8 trên 350.000 cửa sổ, multi-index không còn rẻ như ở quy mô hash toàn cục.
+
+Ngưỡng segment chặt hơn (cùng nhãn chỉ là proxy độ chính xác, không phải ground truth trùng lặp):
+
+| Ngưỡng segment | Cặp | Ảnh test chạm | Cùng nhãn | Cặp/1M cặp ảnh | Ngoại suy 10k×50k |
+|---|---|---|---|---|---|
+| ≤0 | 3 | 3 (0,30%) | 1,000 | 0,3 | ~150 |
+| ≤2 | 13 | 11 (1,10%) | 1,000 | 1,3 | ~650 |
+| ≤4 | 29 | 20 (2,00%) | 0,862 | 2,9 | ~1.450 |
+| ≤6 | 101 | 55 (5,50%) | 0,653 | 10,1 | ~5.050 |
+| ≤8 | 701 | 284 (28,40%) | 0,455 | 70,1 | ~35.050 |
+
+Kiểm chứng theo vùng: cặp cửa sổ thắng khẳng định hai vùng đóng khung cùng nội dung, nên so pixel thật của hai cửa sổ (crop theo thang, resize 16×16, MAD). MAD thô không bất biến độ sáng — bản sao sáng hơn 20 mức có MAD trung vị đúng 20,1 — nên kèm biến thể nMAD trừ trung bình từng cửa sổ trước khi so:
+
+| Cách quét (tập con 1.000×10.000) | Cặp | Ảnh test chạm | Cùng nhãn |
+|---|---|---|---|
+| Segment ≤8 | 701 | 284 (28,40%) | 0,455 |
+| Segment ≤8 + MAD ≤20 | 51 | 33 (3,30%) | 0,647 |
+| Segment ≤8 + nMAD ≤15 | 79 | 35 (3,50%) | 0,696 |
+| Segment ≤8 + nMAD ≤10 | 22 | 12 (1,20%) | 0,773 |
+| Segment ≤6 + nMAD ≤15 | 32 | 21 (2,10%) | 0,750 |
+| Segment ≤4 + MAD ≤30 | 17 | 13 (1,30%) | 0,941 |
+
+670/701 cặp segment ≤8 có khoảng cách toàn cục >12 — vô hình với giai đoạn 1 của tìm kiếm hai giai đoạn; sau kiểm chứng nMAD ≤15 phần ngoài bán kính này còn cỡ vài chục cặp trên tập con, cùng nhãn ~0,6–0,7: segment-first + kiểm chứng là bộ sinh ứng viên cho kiểm tra tay/embedding, không phải phán quyết trùng lặp tự động ở 32×32.
+
+Phía còn lại của đánh đổi, biến đổi trồng vào 300 ảnh test thật (recall so với ảnh gốc):
+
+| Biến đổi | Segment ≤2 | ≤4 | ≤6 | ≤8 | ≤8+MAD≤20 | ≤8+nMAD≤15 |
+|---|---|---|---|---|---|---|
+| Crop tâm 75% | 0,050 | 0,257 | 0,637 | 0,933 | 0,920 | 0,790 |
+| Crop góc 66% | 0,023 | 0,173 | 0,493 | 0,783 | 0,777 | 0,753 |
+| Dải ngang 70% | 0,057 | 0,257 | 0,620 | 0,890 | 0,867 | 0,803 |
+| Crop tâm 75% + sáng + nhiễu | 0,040 | 0,230 | 0,633 | 0,937 | **0,143** | 0,743 |
+| Sáng + nhiễu (không crop) | 1,000 | 1,000 | 1,000 | 1,000 | 0,293 | 1,000 |
+
+Nhận xét: ngưỡng segment chặt mua độ chính xác bằng recall crop — ≤2 cùng nhãn 1,000 nhưng recall crop chỉ 0,02–0,06, vô dụng cho đúng việc segment-first sinh ra để làm. Kiểm chứng theo vùng cắt lũ cặp 701 → 79 (nMAD ≤15) trong khi giữ 0,75–0,80 recall crop thuần và 0,743 crop+sáng+nhiễu; MAD thô giữ crop thuần tốt hơn một chút nhưng sụp trước thay đổi độ sáng (0,143), đúng loại khác biệt phổ biến nhất giữa các bản sao và là thứ chính pHash bỏ qua. Không điểm vận hành nào ở 32×32 cho cả recall crop cao lẫn độ chính xác cao: kiến trúc đúng là hai giai đoạn cho rò rỉ cùng khung, segment-first + nMAD làm bộ sinh ứng viên crop cho tầng kiểm chứng mạnh hơn (embedding/kiểm tra tay).
