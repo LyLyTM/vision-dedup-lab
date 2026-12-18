@@ -273,3 +273,16 @@ AUC tách cặp trồng thật (gộp 4 biến đổi crop, điều kiện segme
 Kết hợp AND với luật v0.9 (segment ≤8 + nMAD16 ≤15: 79 cặp, cùng nhãn 0,696, recall trồng gộp 0,876): thêm embedding8 ≤0,072 giữ 95% cặp trồng của luật gốc mà cắt còn **19 cặp, cùng nhãn 1,000**; thêm nMAD màu ≤13,80 giữ 90% còn 45 cặp/0,822; thêm khoảng cách tốt thứ hai ≤10 giữ 98% còn 61 cặp/0,754. Hỗ trợ cửa sổ dạng ngưỡng ≥2 không kết hợp thêm được ở mức giữ ≥90% (đa số cặp trồng qua nMAD chỉ có đúng 1 cặp cửa sổ ≤8 — thang cửa sổ thưa ở 32×32).
 
 Nhận xét: embedding DCT nhẹ là tầng kiểm chứng thắng áp đảo và gần như miễn phí — không model, không trọng số, chỉ giữ lại độ lớn hệ số mà pHash vứt đi khi lượng tử hoá thành bit. Ở cùng recall crop trồng 0,75, nó giữ 21 cặp cùng nhãn 1,000 so với 55 cặp/0,745 của nMAD16; AUC trồng thật 0,997 nghĩa là gần như mọi cặp crop thật đều gần nhau trong không gian hệ số hơn mọi va chạm khác nhãn. nMAD màu đứng thứ hai (màu là thông tin phép chiếu luma vứt đi), nMAD32 nhỉnh hơn nMAD16 một chút, gradient yếu nhất trong các so sánh pixel, hỗ trợ cửa sổ yếu khi đứng một mình nhưng miễn phí. Recall từng biến đổi ở ngưỡng embedding ≤0,045: crop tâm 0,690, góc 0,630, dải ngang 0,670, crop+sáng+nhiễu 0,667, sáng+nhiễu không crop 1,000 — thấp hơn nMAD16≤15 từng biến đổi (0,75–0,80) vì ngưỡng embedding chọn ở recall gộp 0,75 chặt hơn; đánh đổi nằm ở ngưỡng, không phải ở tín hiệu. Giới hạn còn lại: 21 cặp cùng nhãn 1,000 vẫn là proxy — cần kiểm tra tay/embedding học sâu để khẳng định trùng thật, và ngưỡng 0,045 hiệu chuẩn trên CIFAR-10 32×32, dataset khác phải hiệu chuẩn lại.
+
+## 10. Bộ lọc kiểm chứng trong scan (v0.11)
+
+Sinh bởi `benchmarks/bench_scan_verify.py` (dataset tổng hợp có ground truth: 40 ảnh train, 40 bản trùng trồng vào test — crop tâm 78%, crop góc 74%, crop+sáng+nhiễu, quang học, mỗi loại 10 — và 40 ảnh test không liên quan, 96×96; một lượt quét khởi động nạp cache hash trước khi bấm giờ nên thời gian là chi phí quét cache ấm + kiểm chứng). Ngưỡng lấy nguyên điểm vận hành CIFAR-10 của v0.9/v0.10: nMAD16 ≤15, embedding DCT ≤0,072.
+
+| Cấu hình | Ứng viên | Giữ | Loại | Recall trồng | Dương tính giả | Cặp rò rỉ | Thời gian |
+|---|---|---|---|---|---|---|---|
+| Segment ≤8 | 89 | 89 | 0 | 1,000 | 49 | 57 | 0,95 s |
+| + nMAD16 ≤15 | 89 | 39 | 50 | 0,975 | 0 | 39 | 1,27 s |
+| + embedding ≤0,072 | 89 | 39 | 50 | 0,975 | 0 | 39 | 1,24 s |
+| + cả hai | 89 | 38 | 51 | 0,950 | 0 | 38 | 1,22 s |
+
+Nhận xét: segment ≤8 một mình báo 89 cặp trong đó 49 là va chạm cửa sổ giữa ảnh không liên quan — đúng lũ dương tính giả v0.8/v0.9 đo trên CIFAR-10, nay thấy ở quy mô dataset nhỏ. Một bộ lọc duy nhất (nMAD16 hoặc embedding) xóa sạch FP với giá 1/40 bản trồng và ~0,3 s cho 89 ứng viên (~3,4 ms/cặp gồm đọc lại pixel lười). Phân tách số đo: embedding cặp trồng tối đa 0,0955 (kế tiếp 0,0583) so FP tối thiểu 0,0903, chồng lấn đúng một cặp; nMAD16 trồng tối đa 17,4 so FP tối thiểu 21,1, không chồng lấn — ở 96×96 tổng hợp nMAD16 tách sạch hơn embedding, ngược thứ hạng CIFAR-10 32×32, nhắc rằng ngưỡng và cả lựa chọn tín hiệu phải hiệu chuẩn theo dataset. AND cả hai ngưỡng CIFAR-10 cho recall 0,950, chặt hơn cần thiết ở đây. Cặp bị loại vẫn ở trong báo cáo kèm embedding/nMAD của chúng để kiểm toán.

@@ -33,6 +33,16 @@ def main(argv: list[str] | None = None) -> int:
     p_scan.add_argument("--cache", metavar="PATH",
                         help="cache hash tăng dần (JSON): quét lại chỉ "
                              "tính file mới/đổi, file cũ dùng lại hash")
+    p_scan.add_argument("--verify-embedding", type=float, default=None,
+                        metavar="MAX",
+                        help="chỉ segment: loại cặp ứng viên có khoảng "
+                             "cách embedding DCT cửa sổ thắng > MAX "
+                             "(v0.10 CIFAR-10: 0.072; hiệu chuẩn lại "
+                             "theo dataset)")
+    p_scan.add_argument("--verify-nmad", type=float, default=None,
+                        metavar="MAX",
+                        help="chỉ segment: loại cặp ứng viên có nMAD16 "
+                             "cửa sổ thắng > MAX (v0.9 CIFAR-10: 15)")
     p_scan.add_argument("--fail-on-leakage", action="store_true",
                         help="thoát mã 2 nếu phát hiện rò rỉ (dùng cho CI)")
 
@@ -96,8 +106,19 @@ def main(argv: list[str] | None = None) -> int:
         threshold = 8 if args.method == "segment" else 10
     if not 0 <= threshold <= 64:
         parser.error("--threshold phải nằm trong 0..64")
+    if (args.verify_embedding is not None or args.verify_nmad is not None) \
+            and args.method != "segment":
+        parser.error("--verify-embedding/--verify-nmad chỉ dùng với "
+                     "--method segment")
+    if args.verify_embedding is not None \
+            and not 0.0 <= args.verify_embedding <= 2.0:
+        parser.error("--verify-embedding phải nằm trong 0..2")
+    if args.verify_nmad is not None and args.verify_nmad < 0:
+        parser.error("--verify-nmad phải >= 0")
     report = scan(args.root, method=args.method, threshold=threshold,
-                  cache_path=args.cache)
+                  cache_path=args.cache,
+                  verify_embedding_max=args.verify_embedding,
+                  verify_nmad_max=args.verify_nmad)
     text = (json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
             if args.format == "json" else report.to_markdown())
     if args.output:
@@ -105,7 +126,9 @@ def main(argv: list[str] | None = None) -> int:
             fh.write(text + ("\n" if not text.endswith("\n") else ""))
         print(f"Đã ghi báo cáo: {args.output} "
               f"({len(report.records)} ảnh, {len(report.pairs)} cặp gần trùng, "
-              f"{len(report.leakage)} cặp rò rỉ)")
+              f"{len(report.leakage)} cặp rò rỉ"
+              + (f", {len(report.rejected_pairs)} cặp bị kiểm chứng loại"
+                 if report.verification_enabled else "") + ")")
     else:
         print(text)
     if args.fail_on_leakage and report.leakage:

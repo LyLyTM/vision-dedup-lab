@@ -946,5 +946,109 @@ class TestVerify(unittest.TestCase):
             cifar10_record_to_rgb(b"short")
 
 
+class TestScanVerification(unittest.TestCase):
+    """v0.11: embedding/nMAD verification filter inside scan + CLI."""
+
+    def _dataset(self, root):
+        for split in ("train", "test"):
+            os.makedirs(os.path.join(root, split))
+        base = make_image(71)
+        write_pgm(base, os.path.join(root, "train", "a.pgm"))
+        # exact copy leaked into test: embedding distance 0, nMAD 0
+        write_pgm(base, os.path.join(root, "test", "a_copy.pgm"))
+        # crop of the same image: segment candidate, embedding > 0
+        write_pgm(crop_frac(base, .11, .11, .89, .89),
+                  os.path.join(root, "test", "a_crop.pgm"))
+        write_pgm(make_image(72), os.path.join(root, "train", "b.pgm"))
+
+    def test_no_filter_keeps_all_candidates(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            report = scan(root, method="segment", threshold=8)
+            self.assertFalse(report.verification_enabled)
+            self.assertEqual(report.rejected_pairs, [])
+            self.assertEqual(report.candidates_before_verify,
+                             len(report.pairs))
+            self.assertIsNone(report.to_dict()["verification_filter"])
+
+    def test_strict_embedding_keeps_exact_rejects_crop(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            report = scan(root, method="segment", threshold=8,
+                          verify_embedding_max=0.0)
+            kept = {frozenset((a, b)) for a, b, _ in report.pairs}
+            self.assertIn(frozenset(("train/a.pgm", "test/a_copy.pgm")),
+                          kept)
+            rejected = {frozenset((a, b))
+                        for a, b, _ in report.rejected_pairs}
+            self.assertIn(frozenset(("train/a.pgm", "test/a_crop.pgm")),
+                          rejected)
+            # leakage/clusters only count kept pairs
+            self.assertTrue(all("a_crop" not in a + b
+                                for a, b, _ in report.leakage))
+            self.assertTrue(all("a_crop" not in path
+                                for cluster in report.clusters
+                                for path in cluster))
+            self.assertEqual(report.candidates_before_verify,
+                             len(report.pairs) + len(report.rejected_pairs))
+
+    def test_loose_thresholds_keep_crop_and_report_features(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            report = scan(root, method="segment", threshold=8,
+                          verify_embedding_max=0.072, verify_nmad_max=15.0)
+            crop_pairs = [v for (a, b), v in report.verification.items()
+                          if "a_crop" in a + b and "train/a" in a + b]
+            self.assertTrue(crop_pairs)
+            v = crop_pairs[0]
+            self.assertTrue(v["kept"])
+            self.assertGreater(v["embedding_distance"], 0.0)
+            self.assertLessEqual(v["embedding_distance"], 0.072)
+            self.assertIn("window_a", v)
+            d = report.to_dict()
+            self.assertEqual(
+                d["verification_filter"]["candidates_before_verify"],
+                report.candidates_before_verify)
+            self.assertIn("verification filter", report.to_markdown())
+
+    def test_nmad_only_filter(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            report = scan(root, method="segment", threshold=8,
+                          verify_nmad_max=0.0)
+            kept = {frozenset((a, b)) for a, b, _ in report.pairs}
+            self.assertIn(frozenset(("train/a.pgm", "test/a_copy.pgm")),
+                          kept)
+            self.assertTrue(report.rejected_pairs)
+
+    def test_verify_requires_segment_method(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            with self.assertRaises(ValueError):
+                scan(root, method="phash", verify_embedding_max=0.1)
+            with self.assertRaises(ValueError):
+                scan(root, method="segment", verify_embedding_max=3.0)
+            with self.assertRaises(ValueError):
+                scan(root, method="segment", verify_nmad_max=-1.0)
+
+    def test_cli_verify_flags(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            out = os.path.join(root, "report.json")
+            code = cli_main(["scan", root, "--method", "segment",
+                             "--verify-embedding", "0.072",
+                             "--verify-nmad", "15",
+                             "--format", "json", "--output", out])
+            self.assertEqual(code, 0)
+            with open(out, encoding="utf-8") as fh:
+                d = json.load(fh)
+            self.assertIsNotNone(d["verification_filter"])
+            self.assertEqual(d["verification_filter"]["embedding_max"],
+                             0.072)
+            with self.assertRaises(SystemExit):
+                cli_main(["scan", root, "--method", "phash",
+                          "--verify-embedding", "0.1"])
+
+
 if __name__ == "__main__":
     unittest.main()

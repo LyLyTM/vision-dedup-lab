@@ -12,10 +12,12 @@ import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from .evidence import explain_pair
+from .evidence import explain_pair, window_name
 from .index import MultiIndex, UnionFind
-from .hashes import (SEGMENT_WINDOWS, format_hash, hash_image,
-                     hash_image_segments)
+from .hashes import (SEGMENT_WINDOWS, format_hash, hamming, hash_image,
+                     hash_image_segments, load_grayscale)
+from .twostage import region_mad
+from .verify import region_embedding_distance
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp",
               ".pgm", ".ppm", ".tif", ".tiff"}
@@ -43,6 +45,21 @@ class ScanReport:
     cache_path: Optional[str] = None
     cache_hits: int = 0    # hashes reused from the incremental cache
     cache_misses: int = 0  # hashes actually computed this scan
+    # v0.11 verification filter (segment mode only, opt-in): candidate
+    # pairs are checked against the winning window pair's light DCT
+    # embedding distance and/or normalized region MAD before they are
+    # reported as pairs / leakage / clusters. Rejected candidates stay
+    # in the report for audit instead of silently disappearing.
+    verify_embedding_max: Optional[float] = None
+    verify_nmad_max: Optional[float] = None
+    candidates_before_verify: int = 0
+    rejected_pairs: List[Tuple[str, str, int]] = field(default_factory=list)
+    verification: Dict[Tuple[str, str], dict] = field(default_factory=dict)
+
+    @property
+    def verification_enabled(self) -> bool:
+        return (self.verify_embedding_max is not None
+                or self.verify_nmad_max is not None)
 
     def _evidence_of(self, a: str, b: str) -> Optional[dict]:
         """Evidence trail for a pair (segment mode only, else None)."""
@@ -72,16 +89,30 @@ class ScanReport:
             "near_duplicate_pairs": [
                 {"a": a, "b": b, "distance": d,
                  "split_a": split_of.get(a), "split_b": split_of.get(b),
-                 "evidence": self._evidence_of(a, b)}
+                 "evidence": self._evidence_of(a, b),
+                 "verification": self.verification.get((a, b))}
                 for a, b, d in self.pairs
             ],
             "clusters": self.clusters,
             "leakage_pairs": [
                 {"a": a, "b": b, "distance": d,
                  "split_a": split_of.get(a), "split_b": split_of.get(b),
-                 "evidence": self._evidence_of(a, b)}
+                 "evidence": self._evidence_of(a, b),
+                 "verification": self.verification.get((a, b))}
                 for a, b, d in self.leakage
             ],
+            "verification_filter": ({
+                "embedding_max": self.verify_embedding_max,
+                "nmad16_max": self.verify_nmad_max,
+                "candidates_before_verify": self.candidates_before_verify,
+                "kept_pairs": len(self.pairs),
+                "rejected_pairs": [
+                    {"a": a, "b": b, "distance": d,
+                     "split_a": split_of.get(a),
+                     "split_b": split_of.get(b),
+                     "verification": self.verification.get((a, b))}
+                    for a, b, d in self.rejected_pairs],
+            } if self.verification_enabled else None),
             "errors": [{"path": p, "error": e} for p, e in self.errors],
             "cache": ({"path": self.cache_path, "hits": self.cache_hits,
                        "misses": self.cache_misses}
@@ -105,6 +136,14 @@ class ScanReport:
             lines.append(f"- Cache tăng dần / incremental cache: "
                          f"{self.cache_hits} dùng lại, "
                          f"{self.cache_misses} tính mới (`{self.cache_path}`)")
+        if self.verification_enabled:
+            lines.append(
+                f"- Kiểm chứng ứng viên / verification filter: "
+                f"embedding ≤ {self.verify_embedding_max}, "
+                f"nMAD16 ≤ {self.verify_nmad_max} — "
+                f"{self.candidates_before_verify} ứng viên → "
+                f"{len(self.pairs)} cặp giữ lại, "
+                f"{len(self.rejected_pairs)} cặp bị loại")
         lines += ["",
         ]
         if self.leakage:
@@ -129,6 +168,18 @@ class ScanReport:
         if evidence_lines:
             lines += ["## Bằng chứng biến đổi (evidence trail)", ""]
             lines += evidence_lines
+            lines.append("")
+        if self.rejected_pairs:
+            lines += ["## Cặp ứng viên bị loại bởi kiểm chứng "
+                      "(rejected by verification)", "",
+                      "| Ảnh A | Ảnh B | Segment | Embedding | nMAD16 |",
+                      "|---|---|---|---|---|"]
+            for a, b, dist in self.rejected_pairs:
+                v = self.verification.get((a, b)) or {}
+                lines.append(
+                    f"| `{a}` | `{b}` | {dist} | "
+                    f"{v.get('embedding_distance')} | "
+                    f"{v.get('nmad16')} |")
             lines.append("")
         if self.errors:
             lines += ["## File không đọc được", ""]
@@ -188,8 +239,74 @@ def _save_cache(cache_path: str, method: str, entries: dict) -> None:
     os.replace(tmp, cache_path)
 
 
+def _verify_candidates(report: ScanReport,
+                       candidates: List[Tuple[str, str, int]],
+                       by_path: Dict[str, ImageRecord],
+                       ) -> List[Tuple[str, str, int]]:
+    """Apply the v0.11 embedding/nMAD filter to segment candidates.
+
+    Pixels are loaded lazily, once per image that appears in a
+    candidate pair -- the same lazy principle as the two-stage search.
+    A pair whose pixels cannot be re-read is kept (verification is a
+    filter, not a reason to hide a candidate) and the failure is
+    recorded in its verification entry.
+    """
+    pixels: Dict[str, object] = {}
+
+    def load(rel: str):
+        if rel not in pixels:
+            try:
+                pixels[rel] = load_grayscale(os.path.join(report.root, rel))
+            except Exception as exc:  # kept pair, recorded below
+                pixels[rel] = exc
+        return pixels[rel]
+
+    kept: List[Tuple[str, str, int]] = []
+    for a, b, dist in candidates:
+        ra, rb = by_path[a], by_path[b]
+        win_a = win_b = 0
+        best = None
+        for i, ha in enumerate(ra.segment_hashes):
+            for j, hb in enumerate(rb.segment_hashes):
+                d = hamming(ha, hb)
+                if best is None or d < best:
+                    best, win_a, win_b = d, i, j
+        entry = {"window_a": window_name(win_a),
+                 "window_b": window_name(win_b),
+                 "embedding_distance": None, "nmad16": None,
+                 "kept": True}
+        img_a, img_b = load(a), load(b)
+        if isinstance(img_a, Exception) or isinstance(img_b, Exception):
+            bad = img_a if isinstance(img_a, Exception) else img_b
+            entry["error"] = f"không đọc lại được pixel: {bad}"
+            report.verification[(a, b)] = entry
+            kept.append((a, b, dist))
+            continue
+        emb = region_embedding_distance(img_a, win_a, img_b, win_b)
+        nmad = region_mad(img_a, win_a, img_b, win_b, size=16,
+                          normalize=True)
+        entry["embedding_distance"] = round(emb, 6)
+        entry["nmad16"] = round(nmad, 4)
+        ok = True
+        if (report.verify_embedding_max is not None
+                and emb > report.verify_embedding_max):
+            ok = False
+        if (report.verify_nmad_max is not None
+                and nmad > report.verify_nmad_max):
+            ok = False
+        entry["kept"] = ok
+        report.verification[(a, b)] = entry
+        if ok:
+            kept.append((a, b, dist))
+        else:
+            report.rejected_pairs.append((a, b, dist))
+    return kept
+
+
 def scan(root: str, method: str = "phash", threshold: int = 10,
-         cache_path: Optional[str] = None) -> ScanReport:
+         cache_path: Optional[str] = None,
+         verify_embedding_max: Optional[float] = None,
+         verify_nmad_max: Optional[float] = None) -> ScanReport:
     """Scan `root` for near-duplicates.
 
     method: "ahash" | "dhash" | "phash" for a single global hash, or
@@ -207,16 +324,40 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
     pruned. The cache is per-method; switching method recomputes.
     Note the usual mtime caveat: a file rewritten with identical size
     *and* restored mtime would be treated as unchanged.
+
+    v0.11 verification filter (segment mode only, opt-in): with
+    ``verify_embedding_max`` and/or ``verify_nmad_max`` set, every
+    candidate pair must also pass the winning window pair's light DCT
+    embedding distance (cosine, 0..2) and/or normalized region MAD at
+    16x16 before it counts as a pair / leakage / cluster member.
+    Measured on CIFAR-10 (v0.10): segment <= 8 + nMAD16 <= 15 +
+    embedding <= 0.072 kept 95% of the v0.9 rule's planted crops and
+    cut 79 pairs to 19, all same-label -- but those thresholds are
+    calibrated on 32x32 photos; recalibrate per dataset. Rejected
+    candidates remain in the report (``rejected_pairs``) for audit.
     """
     if method not in ("ahash", "dhash", "phash", "segment"):
         raise ValueError(f"unknown method {method!r}")
+    if verify_embedding_max is not None or verify_nmad_max is not None:
+        if method != "segment":
+            raise ValueError(
+                "verification filter needs method='segment' "
+                "(it compares the winning window pair)")
+        if (verify_embedding_max is not None
+                and not 0.0 <= verify_embedding_max <= 2.0):
+            raise ValueError("verify_embedding_max must be in [0, 2]")
+        if verify_nmad_max is not None and verify_nmad_max < 0.0:
+            raise ValueError("verify_nmad_max must be >= 0")
     report = ScanReport(root=root, method=method, threshold=threshold,
-                        cache_path=cache_path)
+                        cache_path=cache_path,
+                        verify_embedding_max=verify_embedding_max,
+                        verify_nmad_max=verify_nmad_max)
     old_entries = _load_cache(cache_path, method)
     new_entries: dict = {}
     tree = MultiIndex()
     uf = UnionFind()
     by_path: Dict[str, ImageRecord] = {}
+    candidates: List[Tuple[str, str, int]] = []
 
     for rel in collect_images(root):
         full = os.path.join(root, rel)
@@ -264,16 +405,22 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
                 if other not in best or dist < best[other]:
                     best[other] = dist
         for other, dist in best.items():
-            pair = (other, rel, dist)
-            report.pairs.append(pair)
-            uf.union(other, rel)
-            other_split = by_path[other].split
-            if record.split and other_split and record.split != other_split:
-                report.leakage.append(pair)
+            candidates.append((other, rel, dist))
         for i, q in enumerate(query_hashes):
             tree.add(q, f"{rel}#{i}")
 
-    report.pairs.sort(key=lambda p: (p[2], p[0], p[1]))
+    candidates.sort(key=lambda p: (p[2], p[0], p[1]))
+    report.candidates_before_verify = len(candidates)
+    if report.verification_enabled:
+        report.pairs = _verify_candidates(report, candidates, by_path)
+        report.rejected_pairs.sort(key=lambda p: (p[2], p[0], p[1]))
+    else:
+        report.pairs = candidates
+    for a, b, dist in report.pairs:
+        uf.union(a, b)
+        split_a, split_b = by_path[a].split, by_path[b].split
+        if split_a and split_b and split_a != split_b:
+            report.leakage.append((a, b, dist))
     report.leakage.sort(key=lambda p: (p[2], p[0], p[1]))
     report.clusters = sorted(uf.groups(), key=lambda g: (-len(g), g))
     if cache_path:
