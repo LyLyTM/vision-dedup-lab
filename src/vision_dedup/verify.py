@@ -183,7 +183,12 @@ def region_embedding(img: Matrix, window: int,
     if coeffs < 2 or coeffs > 32:
         raise ValueError(f"coeffs must be in [2, 32], got {coeffs}")
     _check_window("window", window)
-    small = _window_pixels(img, window, 32)
+    return _embedding_of_small(_window_pixels(img, window, 32), coeffs)
+
+
+def _embedding_of_small(small: Matrix,
+                        coeffs: int) -> Tuple[float, ...]:
+    """DCT embedding of an already-resized 32x32 plane."""
     dct = _dct2d_low(small, coeffs)
     flat = [dct[y][x] for y in range(coeffs) for x in range(coeffs)][1:]
     norm = math.sqrt(sum(v * v for v in flat))
@@ -293,6 +298,41 @@ def opponent_channels(
                  for i in range(w)] for j in range(h)]
     return y_plane, rg_plane, by_plane
 
+def _opponent_embedding(rgb: Sequence[Matrix], window: int,
+                        coeffs: int) -> Tuple[float, ...]:
+    if len(rgb) != 3:
+        raise ValueError("opponent embedding needs exactly 3 planes")
+    if coeffs < 2 or coeffs > 32:
+        raise ValueError(f"coeffs must be in [2, 32], got {coeffs}")
+    _check_window("window", window)
+    # The opponent transform is a per-pixel linear combination and
+    # bilinear resize is linear, so they commute: resize each RGB
+    # plane's window to 32x32 first, then form opponent planes at
+    # 32x32, instead of converting the full-resolution image and
+    # resizing three full planes. Same embedding (up to float
+    # rounding), a fraction of the work on large images.
+    small = [_window_pixels(chan, window, 32) for chan in rgb]
+    out: list[float] = []
+    for plane in opponent_channels(small):
+        out.extend(_embedding_of_small(plane, coeffs))
+    return tuple(out)
+
+
+def region_opponent_embedding_distance(
+        query_rgb: Sequence[Matrix], query_window: int,
+        reference_rgb: Sequence[Matrix], reference_window: int,
+        coeffs: int = 8) -> float:
+    """Cosine distance between opponent-plane DCT embeddings (v0.13).
+
+    Numerically equal to embedding ``opponent_channels(rgb)`` via
+    :func:`region_color_embedding_distance`, but the opponent planes
+    are formed after the window resize (the two linear operations
+    commute), so cost no longer scales with full image size.
+    """
+    return embedding_distance(
+        _opponent_embedding(query_rgb, query_window, coeffs),
+        _opponent_embedding(reference_rgb, reference_window, coeffs))
+
 
 # ------------------------------------------------------------ bundle
 @dataclass(frozen=True)
@@ -311,6 +351,9 @@ class VerificationFeatures:
     # v0.12 colour embeddings, nan when colour not supplied
     color_embedding_distance: float = float("nan")     # RGB planes
     opponent_embedding_distance: float = float("nan")  # Y/R-G/B-Y
+    # v0.13 cheap 4x4-coeff variants (15 dims/plane vs 63)
+    color_embedding4_distance: float = float("nan")
+    opponent_embedding4_distance: float = float("nan")
 
 
 def pair_features(query_img: Matrix, query_segments: Sequence[int],
@@ -333,16 +376,24 @@ def pair_features(query_img: Matrix, query_segments: Sequence[int],
     color = float("nan")
     color_emb = float("nan")
     opponent_emb = float("nan")
+    color_emb4 = float("nan")
+    opponent_emb4 = float("nan")
     if query_channels or reference_channels:
         color = region_color_mad(query_channels, query_window,
                                  reference_channels, reference_window)
         color_emb = region_color_embedding_distance(
             query_channels, query_window,
             reference_channels, reference_window)
+        color_emb4 = region_color_embedding_distance(
+            query_channels, query_window,
+            reference_channels, reference_window, coeffs=4)
         if len(query_channels) == 3 and len(reference_channels) == 3:
-            opponent_emb = region_color_embedding_distance(
-                opponent_channels(query_channels), query_window,
-                opponent_channels(reference_channels), reference_window)
+            opponent_emb = region_opponent_embedding_distance(
+                query_channels, query_window,
+                reference_channels, reference_window)
+            opponent_emb4 = region_opponent_embedding_distance(
+                query_channels, query_window,
+                reference_channels, reference_window, coeffs=4)
     return VerificationFeatures(
         segment_distance=support.best,
         support=support,
@@ -363,4 +414,6 @@ def pair_features(query_img: Matrix, query_segments: Sequence[int],
         color_nmad=color,
         color_embedding_distance=color_emb,
         opponent_embedding_distance=opponent_emb,
+        color_embedding4_distance=color_emb4,
+        opponent_embedding4_distance=opponent_emb4,
     )

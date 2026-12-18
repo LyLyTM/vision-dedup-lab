@@ -17,7 +17,7 @@ from .index import MultiIndex, UnionFind
 from .hashes import (SEGMENT_WINDOWS, format_hash, hamming, hash_image,
                      hash_image_segments, load_grayscale, load_rgb)
 from .twostage import region_mad
-from .verify import (opponent_channels,
+from .verify import (region_opponent_embedding_distance,
                      region_color_embedding_distance,
                      region_embedding_distance)
 
@@ -56,6 +56,7 @@ class ScanReport:
     verify_nmad_max: Optional[float] = None
     verify_color_embedding_max: Optional[float] = None  # v0.12
     verify_opponent_embedding_max: Optional[float] = None  # v0.12
+    verify_coeffs: int = 8  # v0.13 DCT block size for embedding checks
     candidates_before_verify: int = 0
     rejected_pairs: List[Tuple[str, str, int]] = field(default_factory=list)
     verification: Dict[Tuple[str, str], dict] = field(default_factory=dict)
@@ -113,6 +114,7 @@ class ScanReport:
                 "color_embedding_max": self.verify_color_embedding_max,
                 "opponent_embedding_max":
                     self.verify_opponent_embedding_max,
+                "coeffs": self.verify_coeffs,
                 "candidates_before_verify": self.candidates_before_verify,
                 "kept_pairs": len(self.pairs),
                 "rejected_pairs": [
@@ -152,7 +154,8 @@ class ScanReport:
                 f"nMAD16 ≤ {self.verify_nmad_max}, "
                 f"embedding màu ≤ {self.verify_color_embedding_max}, "
                 f"embedding opponent ≤ "
-                f"{self.verify_opponent_embedding_max} — "
+                f"{self.verify_opponent_embedding_max} "
+                f"(hệ số DCT {self.verify_coeffs}×{self.verify_coeffs}) — "
                 f"{self.candidates_before_verify} ứng viên → "
                 f"{len(self.pairs)} cặp giữ lại, "
                 f"{len(self.rejected_pairs)} cặp bị loại")
@@ -307,7 +310,8 @@ def _verify_candidates(report: ScanReport,
             report.verification[(a, b)] = entry
             kept.append((a, b, dist))
             continue
-        emb = region_embedding_distance(img_a, win_a, img_b, win_b)
+        emb = region_embedding_distance(img_a, win_a, img_b, win_b,
+                                        coeffs=report.verify_coeffs)
         nmad = region_mad(img_a, win_a, img_b, win_b, size=16,
                           normalize=True)
         entry["embedding_distance"] = round(emb, 6)
@@ -329,14 +333,15 @@ def _verify_candidates(report: ScanReport,
             else:
                 if report.verify_color_embedding_max is not None:
                     colour = region_color_embedding_distance(
-                        rgb_a, win_a, rgb_b, win_b)
+                        rgb_a, win_a, rgb_b, win_b,
+                        coeffs=report.verify_coeffs)
                     entry["color_embedding_distance"] = round(colour, 6)
                     if colour > report.verify_color_embedding_max:
                         ok = False
                 if report.verify_opponent_embedding_max is not None:
-                    opponent = region_color_embedding_distance(
-                        opponent_channels(rgb_a), win_a,
-                        opponent_channels(rgb_b), win_b)
+                    opponent = region_opponent_embedding_distance(
+                        rgb_a, win_a, rgb_b, win_b,
+                        coeffs=report.verify_coeffs)
                     entry["opponent_embedding_distance"] = \
                         round(opponent, 6)
                     if opponent > report.verify_opponent_embedding_max:
@@ -356,6 +361,7 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
          verify_nmad_max: Optional[float] = None,
          verify_color_embedding_max: Optional[float] = None,
          verify_opponent_embedding_max: Optional[float] = None,
+         verify_coeffs: int = 8,
          ) -> ScanReport:
     """Scan `root` for near-duplicates.
 
@@ -391,8 +397,16 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
     verifier on CIFAR-10 but rejects colour-edited duplicates --
     see benchmarks/bench_color_embedding_cifar10.py). RGB planes are
     loaded lazily, only for candidate images; grayscale sources
-    degrade to luma planes.
+    degrade to luma planes. v0.13 adds ``verify_coeffs``: the DCT
+    block size (2..32, default 8) shared by every embedding check --
+    smaller blocks (e.g. 4) verify cheaper at some separation cost;
+    thresholds must be recalibrated when it changes (see
+    benchmarks/bench_coeffs_tradeoff.py).
     """
+    if not isinstance(verify_coeffs, int) \
+            or isinstance(verify_coeffs, bool) \
+            or not 2 <= verify_coeffs <= 32:
+        raise ValueError("verify_coeffs must be an int in [2, 32]")
     if method not in ("ahash", "dhash", "phash", "segment"):
         raise ValueError(f"unknown method {method!r}")
     if (verify_embedding_max is not None or verify_nmad_max is not None
@@ -422,7 +436,8 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
                         verify_color_embedding_max=
                         verify_color_embedding_max,
                         verify_opponent_embedding_max=
-                        verify_opponent_embedding_max)
+                        verify_opponent_embedding_max,
+                        verify_coeffs=verify_coeffs)
     old_entries = _load_cache(cache_path, method)
     new_entries: dict = {}
     tree = MultiIndex()

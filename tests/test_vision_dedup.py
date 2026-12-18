@@ -29,6 +29,7 @@ from vision_dedup.verify import (color_embedding, embedding_distance,  # noqa: E
                                  region_color_embedding_distance,
                                  region_color_mad, region_embedding,
                                  region_embedding_distance,
+                                 region_opponent_embedding_distance,
                                  region_gradient_mad, window_support)
 from vision_dedup.twostage import (SegmentMatch, region_mad,  # noqa: E402
                                    segment_index_search,
@@ -1251,6 +1252,84 @@ class TestScanVerification(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scan(root, method="segment",
                      verify_opponent_embedding_max=-0.1)
+
+
+class TestCoeffsTradeoff(unittest.TestCase):
+    """v0.13: verify_coeffs, cheap 4x4 colour fields, fast opponent."""
+
+    def _colour(self, seed):
+        base = make_image(seed)
+        tint = make_image(seed + 7000)
+        r = [[min(255.0, 0.75 * base[y][x] + 0.45 * tint[y][x])
+              for x in range(96)] for y in range(96)]
+        return (r, base, make_image(seed + 9000))
+
+    def test_fast_opponent_matches_slow_route(self):
+        a, b = self._colour(41), self._colour(42)
+        for coeffs in (2, 4, 8):
+            fast = region_opponent_embedding_distance(
+                a, 3, b, 5, coeffs=coeffs)
+            slow = region_color_embedding_distance(
+                opponent_channels(a), 3, opponent_channels(b), 5,
+                coeffs=coeffs)
+            self.assertAlmostEqual(fast, slow, places=9)
+
+    def test_fast_opponent_rejects_bad_input(self):
+        a = self._colour(43)
+        with self.assertRaises(ValueError):
+            region_opponent_embedding_distance(a[:2], 0, a, 0)
+        with self.assertRaises(ValueError):
+            region_opponent_embedding_distance(a, 0, a, 0, coeffs=1)
+        with self.assertRaises(ValueError):
+            region_opponent_embedding_distance(a, 99, a, 0)
+
+    def test_pair_features_cheap_colour_fields(self):
+        a, b = self._colour(44), self._colour(45)
+        feats = pair_features(a[1], segment_hashes(a[1]), 0,
+                              b[1], segment_hashes(b[1]), 0,
+                              query_channels=a, reference_channels=b)
+        self.assertAlmostEqual(
+            feats.color_embedding4_distance,
+            region_color_embedding_distance(a, 0, b, 0, coeffs=4),
+            places=12)
+        self.assertAlmostEqual(
+            feats.opponent_embedding4_distance,
+            region_opponent_embedding_distance(a, 0, b, 0, coeffs=4),
+            places=12)
+        bare = pair_features(a[1], segment_hashes(a[1]), 0,
+                             b[1], segment_hashes(b[1]), 0)
+        self.assertTrue(bare.color_embedding4_distance !=
+                        bare.color_embedding4_distance)  # NaN
+
+    def test_scan_verify_coeffs(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "train"))
+            os.makedirs(os.path.join(root, "test"))
+            img = make_image(51)
+            write_pgm(img, os.path.join(root, "train", "a.pgm"))
+            write_pgm(crop_frac(img, .11, .11, .89, .89),
+                      os.path.join(root, "test", "a_crop.pgm"))
+            report = scan(root, method="segment", threshold=8,
+                          verify_embedding_max=0.5, verify_coeffs=4)
+            self.assertEqual(report.verify_coeffs, 4)
+            self.assertEqual(
+                report.to_dict()["verification_filter"]["coeffs"], 4)
+            self.assertIn("4×4", report.to_markdown())
+            for bad in (1, 33, 4.5, True):
+                with self.assertRaises(ValueError):
+                    scan(root, method="segment", verify_coeffs=bad)
+            out = os.path.join(root, "r.json")
+            code = cli_main(["scan", root, "--method", "segment",
+                             "--verify-embedding", "0.5",
+                             "--verify-coeffs", "4",
+                             "--format", "json", "--output", out])
+            self.assertEqual(code, 0)
+            with open(out, encoding="utf-8") as fh:
+                self.assertEqual(
+                    json.load(fh)["verification_filter"]["coeffs"], 4)
+            with self.assertRaises(SystemExit):
+                cli_main(["scan", root, "--method", "segment",
+                          "--verify-coeffs", "99"])
 
 
 if __name__ == "__main__":

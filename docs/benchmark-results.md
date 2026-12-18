@@ -332,3 +332,23 @@ Recall từng biến đổi trồng ở ngưỡng điểm vận hành trên (đ�
 | Crop+cân bằng trắng | 0,937 | **0,663** | 0,660 | 0,663 | 0,083 | 0,623 |
 
 Nhận xét: ba embedding trả lời ba câu hỏi khác nhau. Luma mù màu hoàn toàn (hoán kênh vẫn recall 0,953, mất màu 1,000) — đúng nếu bản sửa màu vẫn tính là trùng/rò rỉ. RGB từng kênh giữ bất biến gain từng kênh đúng như thiết kế (cân bằng trắng 0,997, trung vị khoảng cách 0,001) đồng thời thấy sửa màu thật (mất màu 0,673, hoán kênh 0,467), AUC trồng 0,999 nhỉnh hơn luma. Opponent tách crop nguyên màu khỏi va chạm gần như hoàn hảo (AUC 1,000, 10 cặp cùng nhãn 1,000) vì mặt phẳng chroma chuẩn hoá riêng không bị cấu trúc chung pha loãng — nhưng chính chuẩn hoá riêng đó khuếch đại sửa màu và nhiễu: cân bằng trắng đổi mẫu R−G (không chỉ thang đo) nên recall sụp 0,263, mất màu/hoán kênh gần như bị loại hết (0,007), nhiễu hai kênh cộng dồn trong hiệu chroma kéo crop+sáng+nhiễu xuống 0,480; ngược lại bão hoà là thang đo thuần trên chroma nên opponent bất biến đúng (1,000). AUC cùng nhãn của opponent chỉ 0,634 (ngang nMAD) dù AUC trồng 1,000: cặp cùng nhãn không phải bản sao thì màu khác nhau thật, opponent phạt đúng điều đó — nhắc lại cùng nhãn là proxy, không phải ground truth. Khuyến nghị vận hành: mặc định RGB (`--verify-color-embedding`) khi sửa màu vẫn là trùng; opponent (`--verify-opponent-embedding`) khi cần hàng đợi duyệt tay ngắn nhất cho bản sao nguyên màu. Ngưỡng hiệu chuẩn CIFAR-10 32×32, dataset khác chạy lại benchmark này.
+
+## 12. Khối DCT nhỏ hơn + opponent nhanh (v0.13)
+
+`benchmarks/bench_coeffs_tradeoff.py` (~28 giây): ảnh màu tổng hợp 96×96, 40 cặp trồng (crop 78% / crop+sáng+nhiễu / cân bằng trắng, cửa sổ thắng từ segment hash thật) vs 40 cặp không liên quan + 40 âm tính cứng (cùng trường nền nên cấu trúc luma gần giống hệt, khác tint màu). AUC trồng-vs-không-liên-quan bão hoà 1,000 ở mọi coeffs ≥3 cho cả ba tín hiệu (luma coeffs 2: 0,999) nên bảng dưới tập trung AUC cứng và chi phí:
+
+| coeffs | chiều | luma AUC cứng | RGB AUC cứng | opponent AUC cứng | RGB ms/cặp | opponent ms/cặp | opponent đường cũ ms/cặp |
+|---|---|---|---|---|---|---|---|
+| 2 | 3 | 0,759 | 0,980 | 0,992 | 2,28 | 2,91 | 7,34 |
+| 3 | 8 | 0,889 | 1,000 | 1,000 | 2,63 | 3,26 | 7,58 |
+| 4 | 15 | 0,922 | 1,000 | 1,000 | 2,90 | 3,61 | 7,94 |
+| 6 | 35 | 0,943 | 1,000 | 1,000 | 3,67 | 4,26 | 8,72 |
+| 8 | 63 | 0,942 | 1,000 | 1,000 | 4,43 | 5,02 | 9,57 |
+| 12 | 143 | 0,940 | 1,000 | 1,000 | 6,43 | 7,00 | 11,47 |
+
+Đọc kết quả:
+
+- **Chất lượng bão hoà sớm trên tổng hợp**: coeffs 3 (8 chiều/mặt phẳng) đã AUC cứng 1,000 cho RGB/opponent; luma trần 0,943 ở coeffs 6 rồi đi ngang — âm tính cứng dùng chung cấu trúc nên thêm hệ số luma không cứu được, đúng lý do embedding màu tồn tại. Trung vị khoảng cách trồng tăng nhẹ theo coeffs (opponent 0,0083 ở 2 → 0,0121 ở 12), ngưỡng giữ 95% trồng quanh 0,056–0,066 cho opponent coeffs ≥3.
+- **Chi phí không tỉ lệ với số chiều**: opponent coeffs 4 rẻ hơn 8 chỉ 3,61 vs 5,02 ms/cặp (1,39×) dù chiều ít hơn 4,2×, vì resize cửa sổ về 32×32 và DCT khối thấp chi phối. Muốn kiểm chứng rẻ hơn nữa phải tấn công resize (ví dụ resize thẳng về 16×16 cho coeffs nhỏ — chưa đo, đổi ngưỡng).
+- **Opponent đường nhanh giống hệt, nhanh ~1,9×**: biến đổi opponent tuyến tính từng pixel hoán đổi với resize song tuyến tuyến tính, nên dựng mặt phẳng opponent sau resize 32×32 cho cùng embedding (test khớp 1e-9, benchmark khoảng cách trùng từng số in). Lợi thế tăng theo kích thước ảnh gốc vì đường cũ dựng opponent toàn ảnh.
+- Giới hạn: tổng hợp 96×96 tách dễ hơn CIFAR-10 32×32 nhiều (mục 11 opponent AUC trồng 1,000 nhưng điểm vận hành vẫn phải đánh đổi recall); chưa hạ mặc định verify_coeffs=8 cho tới khi coeffs 3–4 được hiệu chuẩn trên dữ liệu thật.

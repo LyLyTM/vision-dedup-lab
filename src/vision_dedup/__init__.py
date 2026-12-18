@@ -17,10 +17,11 @@ from .verify import (VerificationFeatures, WindowSupport,
                      color_embedding, embedding_distance,
                      opponent_channels, pair_features,
                      region_color_embedding_distance, region_color_mad,
+                     region_opponent_embedding_distance,
                      region_embedding, region_embedding_distance,
                      region_gradient_mad, window_support)
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 __all__ = [
     "BKTree", "MultiIndex", "UnionFind", "HASHERS", "SEGMENT_WINDOWS",
     "Evidence", "WindowMatch", "explain_images", "explain_pair",
@@ -37,5 +38,6 @@ __all__ = [
     "embedding_distance", "opponent_channels", "pair_features",
     "region_color_embedding_distance", "region_color_mad",
     "region_embedding", "region_embedding_distance",
+    "region_opponent_embedding_distance",
     "region_gradient_mad", "window_support", "__version__",
 ]

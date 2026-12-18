@@ -55,6 +55,12 @@ def main(argv: list[str] | None = None) -> int:
                              "> MAX (chặt nhất nhưng loại cả bản "
                              "trùng đã sửa màu; hiệu chuẩn theo "
                              "dataset)")
+    p_scan.add_argument("--verify-coeffs", type=int, default=8,
+                        metavar="N",
+                        help="kích thước khối DCT NxN cho mọi kiểm "
+                             "chứng embedding (2..32, mặc định 8; "
+                             "4 rẻ hơn nhưng phải hiệu chuẩn lại "
+                             "ngưỡng)")
     p_scan.add_argument("--fail-on-leakage", action="store_true",
                         help="thoát mã 2 nếu phát hiện rò rỉ (dùng cho CI)")
 
@@ -137,13 +143,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.verify_opponent_embedding is not None \
             and not 0.0 <= args.verify_opponent_embedding <= 2.0:
         parser.error("--verify-opponent-embedding phải nằm trong 0..2")
+    if not 2 <= args.verify_coeffs <= 32:
+        parser.error("--verify-coeffs phải nằm trong 2..32")
     report = scan(args.root, method=args.method, threshold=threshold,
                   cache_path=args.cache,
                   verify_embedding_max=args.verify_embedding,
                   verify_nmad_max=args.verify_nmad,
                   verify_color_embedding_max=args.verify_color_embedding,
                   verify_opponent_embedding_max=
-                  args.verify_opponent_embedding)
+                  args.verify_opponent_embedding,
+                  verify_coeffs=args.verify_coeffs)
     text = (json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
             if args.format == "json" else report.to_markdown())
     if args.output:

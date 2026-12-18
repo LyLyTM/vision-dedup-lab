@@ -271,6 +271,25 @@ vision-dedup scan ./dataset --method segment --verify-nmad 15 --verify-opponent-
 ```
 
 
+## v0.13 — Khối DCT nhỏ hơn + opponent nhanh hơn: chi phí kiểm chứng đo lại
+
+Embedding kiểm chứng v0.10–v0.12 đều dùng khối DCT 8×8 (63 chiều/mặt phẳng). v0.13 cho chọn kích thước khối (`scan(..., verify_coeffs=N)`, CLI `--verify-coeffs N`, 2..32, áp dụng cho mọi kiểm chứng embedding luma/màu/opponent; báo cáo MD/JSON ghi lại N) và thêm trường rẻ 4×4 vào `pair_features` (`color_embedding4_distance`, `opponent_embedding4_distance`). Đo trên ảnh màu tổng hợp 96×96, 40 cặp trồng (crop 78%, crop+sáng+nhiễu, cân bằng trắng) vs 40 không liên quan + 40 âm tính cứng (cùng cấu trúc luma, khác tint màu) — `benchmarks/bench_coeffs_tradeoff.py`, chi tiết ở [`docs/benchmark-results.md`](docs/benchmark-results.md) mục 12:
+
+| coeffs | chiều/mặt phẳng | AUC cứng RGB | AUC cứng opponent | opponent ms/cặp |
+|---|---|---|---|---|
+| 2 | 3 | 0,980 | 0,992 | 2,91 |
+| 3 | 8 | **1,000** | **1,000** | 3,26 |
+| 4 | 15 | **1,000** | **1,000** | 3,61 |
+| 8 | 63 | 1,000 | 1,000 | 5,02 |
+| 12 | 143 | 1,000 | 1,000 | 7,00 |
+
+- Trên tổng hợp, coeffs 3–4 đã tách sạch như 8; luma trần AUC cứng 0,943 (coeffs 6) vì âm tính cứng dùng chung cấu trúc. Nhưng chi phí không giảm theo số chiều: resize cửa sổ về 32×32 chi phối, nên coeffs 4 chỉ rẻ hơn 8 khoảng 1,3–1,5× chứ không phải 4×. Ngưỡng phải hiệu chuẩn lại khi đổi coeffs, và kết luận "3–4 là đủ" cần kiểm chứng trên dữ liệu thật trước khi hạ mặc định (vẫn 8).
+- **Opponent nhanh hơn ~1,9× mà khoảng cách giống hệt**: biến đổi opponent là tổ hợp tuyến tính từng pixel, resize song tuyến cũng tuyến tính, nên hai phép hoán đổi được — `region_opponent_embedding_distance` resize cửa sổ từng kênh về 32×32 rồi mới dựng mặt phẳng opponent ở 32×32, thay vì dựng opponent toàn ảnh rồi resize (9,57 → 5,02 ms/cặp ở coeffs 8, test đối chiếu hai đường khớp 1e-9). `scan` và `pair_features` đã dùng đường nhanh.
+
+```bash
+vision-dedup scan ./dataset --method segment --verify-opponent-embedding 0.066 --verify-coeffs 4
+```
+
 ## Cài đặt & dùng
 
 Không phụ thuộc thư viện ngoài cho PGM/PPM; cài thêm Pillow để đọc JPEG/PNG/…:
@@ -320,7 +339,7 @@ PYTHONPATH=src python3 examples_demo.py
 ## Kiểm chứng
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests   # 76 test
+PYTHONPATH=src python3 -m unittest discover -s tests   # 80 test
 PYTHONPATH=src python3 benchmarks/bench.py             # sinh lại docs/benchmark-results.md
 python3 benchmarks/bench_hash_speed.py                 # v0.6 vs trước-v0.6, tự assert hash giống hệt
 python3 benchmarks/bench_cifar10.py <cifar-10-batches-bin>  # v0.7 quét rò rỉ CIFAR-10 thật (~4 phút)
@@ -329,9 +348,10 @@ python3 benchmarks/bench_segment_first_cifar10.py <cifar-10-batches-bin>  # v0.9
 python3 benchmarks/bench_verify_cifar10.py <cifar-10-batches-bin>  # v0.10 tầng kiểm chứng mạnh hơn (~8,5 phút)
 python3 benchmarks/bench_scan_verify.py                # v0.11 bộ lọc kiểm chứng trong scan, ground truth tổng hợp
 python3 benchmarks/bench_color_embedding_cifar10.py <cifar-10-batches-bin>  # v0.12 embedding màu RGB/opponent (~10 phút)
+python3 benchmarks/bench_coeffs_tradeoff.py            # v0.13 khối DCT 2..12 + opponent nhanh, tổng hợp
 ```
 
-Test bao gồm: embedding màu v0.12 (bất biến gain từng kênh đúng tuyệt đối, hoán kênh xa, thấy màu mà luma bỏ sót kể cả khi luma giống hệt, ảnh xám suy biến về khoảng cách luma, trọng số kênh, reader RGB PNM, bộ lọc màu/opponent trong scan/CLI giữ bản cân bằng trắng loại bản hoán kênh), bộ lọc kiểm chứng v0.11 trong scan/CLI (giữ bản sao đúng, loại crop ở ngưỡng chặt, rò rỉ/cụm chỉ tính cặp đã giữ, báo cáo MD/JSON kèm cặp bị loại, từ chối method không phải segment), tầng kiểm chứng v0.10 (hỗ trợ cửa sổ khớp brute force, gradient bất biến độ sáng, nMAD màu thấy điều luma bỏ sót, embedding DCT dấu hệ số khớp bit pHash + cửa sổ phẳng, bundle pair_features, reader RGB), segment-first kèm cửa sổ thắng (khớp brute force kể cả tie-breaking, region MAD/nMAD bất biến độ sáng, kiểm chứng giữ crop loại va chạm, provider lười), tìm kiếm hai giai đoạn (provider lười chỉ gọi cho ảnh trong cặp ứng viên, cặp biên toàn cục 9–12 chỉ giữ khi có cửa sổ khớp, crop cứng bị giai đoạn 1 bỏ lỡ nhưng segment-index bắt được, segment-index khớp brute force), reader CIFAR-10 binary (trọng số luma từng kênh, split/index/nhãn/raw bytes, file cắt cụt/thiếu bị từ chối, histogram nhãn), tối ưu tốc độ v0.6 không đổi hash (DCT khối thấp vs DCT đầy đủ, segment tại chỗ vs crop-rồi-hash, Hamming/`segment_distance` vs reference, ảnh rỗng bị từ chối), evidence trail khớp biến đổi thật (cùng khung/crop tâm/crop wide/cả hai reframe/không liên quan, khung crop trong một thang, CLI `explain`, evidence trong báo cáo scan), tính đúng của cả ba hash, segment hash bắt được crop tâm/góc/wide/tall/sát cạnh mà pHash toàn cục bỏ sót (kể cả quét rò rỉ ảnh bị crop lọt split), multi-index và BK-tree khớp brute force ở nhiều bán kính (kể cả bán kính lớn rơi về quét tuyến tính), phát hiện rò rỉ + file hỏng khi quét, cache tăng dần (dùng lại toàn bộ, file đổi/xóa, cache hỏng/khác method/thang cửa sổ cũ), và mã thoát CI.
+Test bao gồm: v0.13 (opponent đường nhanh khớp đường chậm 1e-9 ở coeffs 2/4/8, trường màu 4×4 trong pair_features + NaN khi không có màu, verify_coeffs trong scan/CLI/báo cáo + từ chối giá trị ngoài 2..32), embedding màu v0.12 (bất biến gain từng kênh đúng tuyệt đối, hoán kênh xa, thấy màu mà luma bỏ sót kể cả khi luma giống hệt, ảnh xám suy biến về khoảng cách luma, trọng số kênh, reader RGB PNM, bộ lọc màu/opponent trong scan/CLI giữ bản cân bằng trắng loại bản hoán kênh), bộ lọc kiểm chứng v0.11 trong scan/CLI (giữ bản sao đúng, loại crop ở ngưỡng chặt, rò rỉ/cụm chỉ tính cặp đã giữ, báo cáo MD/JSON kèm cặp bị loại, từ chối method không phải segment), tầng kiểm chứng v0.10 (hỗ trợ cửa sổ khớp brute force, gradient bất biến độ sáng, nMAD màu thấy điều luma bỏ sót, embedding DCT dấu hệ số khớp bit pHash + cửa sổ phẳng, bundle pair_features, reader RGB), segment-first kèm cửa sổ thắng (khớp brute force kể cả tie-breaking, region MAD/nMAD bất biến độ sáng, kiểm chứng giữ crop loại va chạm, provider lười), tìm kiếm hai giai đoạn (provider lười chỉ gọi cho ảnh trong cặp ứng viên, cặp biên toàn cục 9–12 chỉ giữ khi có cửa sổ khớp, crop cứng bị giai đoạn 1 bỏ lỡ nhưng segment-index bắt được, segment-index khớp brute force), reader CIFAR-10 binary (trọng số luma từng kênh, split/index/nhãn/raw bytes, file cắt cụt/thiếu bị từ chối, histogram nhãn), tối ưu tốc độ v0.6 không đổi hash (DCT khối thấp vs DCT đầy đủ, segment tại chỗ vs crop-rồi-hash, Hamming/`segment_distance` vs reference, ảnh rỗng bị từ chối), evidence trail khớp biến đổi thật (cùng khung/crop tâm/crop wide/cả hai reframe/không liên quan, khung crop trong một thang, CLI `explain`, evidence trong báo cáo scan), tính đúng của cả ba hash, segment hash bắt được crop tâm/góc/wide/tall/sát cạnh mà pHash toàn cục bỏ sót (kể cả quét rò rỉ ảnh bị crop lọt split), multi-index và BK-tree khớp brute force ở nhiều bán kính (kể cả bán kính lớn rơi về quét tuyến tính), phát hiện rò rỉ + file hỏng khi quét, cache tăng dần (dùng lại toàn bộ, file đổi/xóa, cache hỏng/khác method/thang cửa sổ cũ), và mã thoát CI.
 
 ## Cấu trúc
 
@@ -364,6 +384,8 @@ docs/         kết quả benchmark sinh tự động
 - [x] Tầng kiểm chứng mạnh hơn cho ứng viên crop của segment-first — xong ở v0.10 (embedding DCT nhẹ AUC trồng thật 0,997; 21 cặp cùng nhãn 1,000 ở recall crop 0,75)
 - [x] Tích hợp kiểm chứng embedding/nMAD vào `scan`/CLI — xong ở v0.11 (FP 49→0 ở recall trồng 0,975 trên ground truth tổng hợp)
 - [x] Embedding DCT màu từng kênh + opponent — xong ở v0.12 (opponent AUC trồng 1,000, 10 cặp cùng nhãn 1,000 ở recall crop 0,75 nhưng loại bản sửa màu; RGB AUC 0,999 bất biến cân bằng trắng)
+- [x] Khối DCT nhỏ hơn cho kiểm chứng + opponent nhanh — xong ở v0.13 (coeffs 3–4 AUC cứng 1,000 trên tổng hợp, chi phí do resize chi phối; opponent hoán đổi resize/biến đổi tuyến tính nhanh ~1,9× khoảng cách giống hệt)
+- [ ] Hiệu chuẩn coeffs 3–4 trên CIFAR-10/dataset thật trước khi cân nhắc hạ mặc định verify_coeffs
 
 ## Giấy phép
 
