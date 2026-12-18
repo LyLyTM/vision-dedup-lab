@@ -14,8 +14,10 @@ from synth import (CROP_TRANSFORMS, TRANSFORMS, brightness,  # noqa: E402
                    crop_frac, make_image, noise, write_pgm)
 from vision_dedup.index import BKTree, MultiIndex, UnionFind            # noqa: E402
 from vision_dedup.cli import main as cli_main                # noqa: E402
-from vision_dedup.hashes import (HASHERS, SEGMENT_WINDOWS,  # noqa: E402
-                                 crop_fraction, hamming, hash_image,
+from vision_dedup.hashes import (EXTENDED_SEGMENT_WINDOWS,  # noqa: E402
+                                 HASHERS, SEGMENT_WINDOWS,
+                                 crop_fraction, edge_mid_windows,
+                                 grid_windows, hamming, hash_image,
                                  load_grayscale, load_rgb, phash,
                                  segment_distance, segment_hashes)
 from vision_dedup.evidence import (compose_rect, explain_images,  # noqa: E402
@@ -2477,6 +2479,84 @@ class TestThresholdCalibration(unittest.TestCase):
         self.assertEqual(
             len(opponent_embedding(rgb_a, 0, coeffs=4, size=16)),
             3 * (4 * 4 - 1))
+
+
+class TestShiftedWindows(unittest.TestCase):
+    """v0.26: off-centre (edge-mid / grid) windows for the ladder."""
+
+    def test_edge_mid_geometry(self):
+        wins = edge_mid_windows(0.76)
+        self.assertEqual(len(wins), 4)
+        for x0, y0, x1, y1 in wins:
+            self.assertAlmostEqual(x1 - x0, 0.76)
+            self.assertAlmostEqual(y1 - y0, 0.76)
+        # Each window is flush to exactly one edge, centred on the
+        # other axis, and none duplicates a standard-ladder window.
+        self.assertEqual(wins[0][0], 0.0)
+        self.assertEqual(wins[1][2], 1.0)
+        self.assertEqual(wins[2][1], 0.0)
+        self.assertEqual(wins[3][3], 1.0)
+        for win in wins:
+            self.assertNotIn(win, SEGMENT_WINDOWS)
+        with self.assertRaises(ValueError):
+            edge_mid_windows(0.0)
+        with self.assertRaises(ValueError):
+            edge_mid_windows(1.5)
+
+    def test_grid_windows(self):
+        grid = grid_windows(0.76, 3)
+        self.assertEqual(len(grid), 9)
+        # 3x3 at a ladder scale = centre + corners + edge-mids.
+        self.assertIn((0.12, 0.12, 0.88, 0.88),
+                      [tuple(round(v, 9) for v in w) for w in grid])
+        for win in edge_mid_windows(0.76):
+            self.assertTrue(any(
+                all(abs(a - b) < 1e-9 for a, b in zip(win, g))
+                for g in grid))
+        self.assertEqual(len(grid_windows(0.7, 1)), 1)
+        self.assertEqual(len(grid_windows(0.7, 4)), 16)
+        with self.assertRaises(ValueError):
+            grid_windows(0.7, 0)
+
+    def test_extended_ladder_is_superset_prefix(self):
+        # Extended ladder keeps the standard 35 windows first, in
+        # order, so existing window indices keep their meaning; the
+        # appended windows are all new.
+        self.assertEqual(EXTENDED_SEGMENT_WINDOWS[:35],
+                         SEGMENT_WINDOWS)
+        extra = EXTENDED_SEGMENT_WINDOWS[35:]
+        self.assertTrue(extra)
+        self.assertEqual(len(set(EXTENDED_SEGMENT_WINDOWS)),
+                         len(EXTENDED_SEGMENT_WINDOWS))
+        img = make_image(7)
+        base = segment_hashes(img)
+        ext = segment_hashes(img, windows=EXTENDED_SEGMENT_WINDOWS)
+        self.assertEqual(ext[:35], base)
+        self.assertEqual(len(ext), len(EXTENDED_SEGMENT_WINDOWS))
+
+    def test_custom_windows_validation(self):
+        img = make_image(7)
+        with self.assertRaises(ValueError):
+            segment_hashes(img, windows=[])
+        with self.assertRaises(ValueError):
+            segment_hashes(img, windows=[(0.5, 0.0, 0.4, 1.0)])
+        with self.assertRaises(ValueError):
+            segment_hashes(img, windows=[(-0.1, 0.0, 0.5, 1.0)])
+        one = segment_hashes(img, windows=[(0.0, 0.0, 1.0, 1.0)])
+        self.assertEqual(one, (phash(img),))
+
+    def test_extended_never_worse_distance(self):
+        # Min over a superset of window pairs can only shrink.
+        for seed in (21, 22):
+            img = make_image(seed)
+            cropped = crop_frac(img, 0.18, 0.04, 0.93, 0.79)
+            d_base = segment_distance(segment_hashes(img),
+                                      segment_hashes(cropped))
+            d_ext = segment_distance(
+                segment_hashes(img, windows=EXTENDED_SEGMENT_WINDOWS),
+                segment_hashes(cropped,
+                               windows=EXTENDED_SEGMENT_WINDOWS))
+            self.assertLessEqual(d_ext, d_base)
 
 
 if __name__ == "__main__":

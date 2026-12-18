@@ -328,6 +328,52 @@ def _bands(frac: float) -> List[Tuple[float, float, float, float]]:
             (0.0, 0.0, f, 1.0), (1.0 - f, 0.0, 1.0, 1.0)]
 
 
+def edge_mid_windows(
+        frac: float) -> List[Tuple[float, float, float, float]]:
+    """Square windows flush to one edge, centred on the other axis.
+
+    Order: left, right, top, bottom. These are the positions an
+    off-centre crop passes through between the centre rung and a
+    corner rung of the same scale, which neither aligns with.
+    """
+    if not 0.0 < frac <= 1.0:
+        raise ValueError(f"frac must be in (0, 1], got {frac}")
+    m = (1.0 - frac) / 2.0
+    return [(0.0, m, frac, 1.0 - m), (1.0 - frac, m, 1.0, 1.0 - m),
+            (m, 0.0, 1.0 - m, frac), (m, 1.0 - frac, 1.0 - m, 1.0)]
+
+
+def grid_windows(frac: float,
+                 steps: int) -> List[Tuple[float, float, float, float]]:
+    """``steps`` x ``steps`` square windows of side ``frac`` whose
+    top-left corners tile [0, 1-frac] evenly on both axes (row-major).
+
+    ``steps=3`` at frac=0.76 reproduces the centre + corner rungs and
+    adds the four edge-mid positions; larger ``steps`` densify the
+    position grid at that scale.
+    """
+    if not 0.0 < frac <= 1.0:
+        raise ValueError(f"frac must be in (0, 1], got {frac}")
+    if steps < 1:
+        raise ValueError(f"steps must be >= 1, got {steps}")
+    if steps == 1:
+        pos = [(1.0 - frac) / 2.0]
+    else:
+        pos = [i * (1.0 - frac) / (steps - 1) for i in range(steps)]
+    return [(x, y, x + frac, y + frac) for y in pos for x in pos]
+
+
+def _dedup_windows(windows):
+    seen = set()
+    out = []
+    for win in windows:
+        key = tuple(round(v, 9) for v in win)
+        if key not in seen:
+            seen.add(key)
+            out.append(win)
+    return out
+
+
 #: Window ladder as (x0, y0, x1, y1) fractions of width/height.
 SEGMENT_WINDOWS: Tuple[Tuple[float, float, float, float], ...] = tuple(
     [(0.0, 0.0, 1.0, 1.0)]
@@ -335,6 +381,30 @@ SEGMENT_WINDOWS: Tuple[Tuple[float, float, float, float], ...] = tuple(
     + _corners(0.88) + _corners(0.76) + _corners(0.64)
     + _bands(0.88) + _bands(0.76) + _bands(0.64)
 )
+
+# v0.26: the standard ladder has centre and corner positions but
+# nothing between them, so an off-centre crop (the common real-world
+# reframe) aligns with no window -- planted off-centre segment
+# recall@8 measured only 0.255-0.347 (v0.25), the candidate-
+# generation bottleneck verification cannot rescue.  Densifying
+# window *positions* at scales between the rungs fixes it: the
+# extended ladder appends 4x4 position grids at 0.70 and 0.58 and a
+# 3x3 grid at 0.82 (76 windows total; edge-mid positions alone, 43
+# windows, only reached off-centre recall@8 0.395-0.405, the grids
+# reach 0.988-0.995 on CIFAR-10/Tiny ImageNet planted crops, and
+# random-offset 0.55-0.70 crops rise 0.200/0.217 -> 0.710/0.640, at
+# random-pair FPR<=8 of 1-2/4,000 vs 0-1/4,000 for the standard
+# ladder -- see benchmarks/bench_offcenter_windows.py).  The
+# standard 35 stay
+# first, in order, so existing window indices keep their meaning.
+# It is opt-in via segment_hashes(windows=EXTENDED_SEGMENT_WINDOWS):
+# tuple length changes, so caches/indexes built on the standard
+# ladder are not silently reinterpreted.
+EXTENDED_SEGMENT_WINDOWS: Tuple[Tuple[float, float, float, float],
+                                ...] = tuple(_dedup_windows(
+    list(SEGMENT_WINDOWS)
+    + grid_windows(0.70, 4) + grid_windows(0.82, 3)
+    + grid_windows(0.58, 4)))
 
 
 def crop_fraction(img: Matrix, x0: float, y0: float,
@@ -351,18 +421,32 @@ def crop_fraction(img: Matrix, x0: float, y0: float,
     return [row[ix0:ix1] for row in img[iy0:iy1]]
 
 
-def segment_hashes(img: Matrix, method: str = "phash") -> Tuple[int, ...]:
-    """Hash every window of the ladder; returns len(SEGMENT_WINDOWS) ints."""
+def segment_hashes(img: Matrix, method: str = "phash",
+                   windows: Sequence[Tuple[float, float, float, float]]
+                   = SEGMENT_WINDOWS) -> Tuple[int, ...]:
+    """Hash every window of ``windows`` (default: the standard ladder).
+
+    Returns one int per window, in window order. Passing a custom
+    ladder (see :func:`edge_mid_windows`, :func:`grid_windows`,
+    ``EXTENDED_SEGMENT_WINDOWS``) changes the hash tuple length, so
+    only compare tuples hashed with the same ladder.
+    """
     if method not in HASHERS:
         raise ValueError(
             f"unknown method {method!r}; choose from {sorted(HASHERS)}")
+    if not windows:
+        raise ValueError("windows must be non-empty")
+    for win in windows:
+        if len(win) != 4 or not (0.0 <= win[0] < win[2] <= 1.0
+                                 and 0.0 <= win[1] < win[3] <= 1.0):
+            raise ValueError(f"invalid window {win!r}")
     region_hasher = _REGION_HASHERS[method]
     h = len(img)
     w = len(img[0]) if h else 0
     if w == 0 or h == 0:
         raise ValueError("empty image")
     out = []
-    for x0, y0, x1, y1 in SEGMENT_WINDOWS:
+    for x0, y0, x1, y1 in windows:
         # Same integer bounds crop_fraction would produce, but the
         # window is resized in place instead of copied first.
         ix0 = min(w - 1, max(0, int(x0 * w)))
@@ -387,5 +471,8 @@ def segment_distance(a: Sequence[int], b: Sequence[int]) -> int:
 
 
 def hash_image_segments(path: str,
-                        method: str = "phash") -> Tuple[int, ...]:
-    return segment_hashes(load_grayscale(path), method)
+                        method: str = "phash",
+                        windows: Sequence[Tuple[float, float, float,
+                                                float]]
+                        = SEGMENT_WINDOWS) -> Tuple[int, ...]:
+    return segment_hashes(load_grayscale(path), method, windows)
