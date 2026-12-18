@@ -1,4 +1,4 @@
-"""Command-line interface: `vision-dedup scan|hash|explain`."""
+"""Command-line interface: `vision-dedup scan|hash|explain|review-calibrate`."""
 from __future__ import annotations
 
 import argparse
@@ -9,6 +9,8 @@ from .evidence import explain_pair
 from .hashes import (format_hash, hamming, hash_image,
                      hash_image_segments, segment_distance)
 from .review import export_review_queue
+from .verdicts import (calibrate_thresholds, calibration_to_markdown,
+                       load_review_verdicts)
 from .scan import scan
 
 
@@ -102,7 +104,49 @@ def main(argv: list[str] | None = None) -> int:
     p_explain.add_argument("--format", choices=["text", "json"],
                            default="text")
 
+    p_cal = sub.add_parser(
+        "review-calibrate",
+        help="đọc verdict đã điền trong review.csv/review.json, "
+             "hiệu chuẩn ngưỡng cho lần quét sau")
+    p_cal.add_argument("review_file",
+                       help="review.csv hoặc review.json đã điền decision")
+    p_cal.add_argument("--format", choices=["md", "json"], default="md")
+    p_cal.add_argument("--output", help="ghi báo cáo ra file thay vì stdout")
+    p_cal.add_argument("--current-threshold", type=float, default=None,
+                       help="ngưỡng Hamming đang dùng, để chấm trên nhãn")
+    p_cal.add_argument("--current-embedding", type=float, default=None)
+    p_cal.add_argument("--current-nmad", type=float, default=None)
+    p_cal.add_argument("--current-color-embedding", type=float,
+                       default=None)
+    p_cal.add_argument("--current-opponent-embedding", type=float,
+                       default=None)
+
     args = parser.parse_args(argv)
+
+    if args.command == "review-calibrate":
+        try:
+            items = load_review_verdicts(args.review_file)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        current = {"distance": args.current_threshold,
+                   "embedding_distance": args.current_embedding,
+                   "nmad16": args.current_nmad,
+                   "color_embedding_distance":
+                       args.current_color_embedding,
+                   "opponent_embedding_distance":
+                       args.current_opponent_embedding}
+        result = calibrate_thresholds(items, current=current)
+        text = (json.dumps(result, ensure_ascii=False, indent=2)
+                if args.format == "json"
+                else calibration_to_markdown(result))
+        if args.output:
+            with open(args.output, "w", encoding="utf-8") as fh:
+                fh.write(text + ("" if text.endswith("\n") else "\n"))
+            print(f"Đã ghi hiệu chuẩn: {args.output} "
+                  f"({result['labelled']}/{result['total']} cặp đã nhãn)")
+        else:
+            print(text, end="" if text.endswith("\n") else "\n")
+        return 0 if result["labelled"] else 1
 
     if args.command == "explain":
         if not 0 <= args.threshold <= 64:

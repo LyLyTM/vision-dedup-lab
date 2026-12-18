@@ -23,6 +23,9 @@ from vision_dedup.evidence import (compose_rect, explain_images,  # noqa: E402
 from vision_dedup.scan import scan                           # noqa: E402
 from vision_dedup.review import (build_review_queue,         # noqa: E402
                                  export_review_queue)
+from vision_dedup.verdicts import (calibrate_thresholds,      # noqa: E402
+                                   load_review_verdicts,
+                                   normalize_decision)
 from vision_dedup.datasets import (CIFAR10_CLASSES,          # noqa: E402
                                    cifar10_class_counts,
                                    cifar10_record_to_gray,
@@ -1547,6 +1550,150 @@ class TestReviewQueue(unittest.TestCase):
                 self.assertLessEqual(len(json.load(fh)["items"]), 2)
             with self.assertRaises(SystemExit):
                 cli_main(["scan", root, "--review-limit", "0"])
+
+
+class TestVerdictCalibration(unittest.TestCase):
+    """v0.16: read review verdicts back, calibrate thresholds."""
+
+    def _items(self):
+        def item(a, status, distance, emb, decision):
+            return {"a": a, "b": a + "_b", "status": status,
+                    "distance": distance, "embedding_distance": emb,
+                    "nmad16": None, "decision": decision}
+        return [
+            item("p1", "kept", 0, 0.01, "duplicate"),
+            item("p2", "kept", 2, 0.03, "duplicate"),
+            item("p3", "kept", 4, 0.05, "duplicate"),
+            item("p4", "rejected", 4, 0.09, "duplicate"),
+            item("n1", "kept", 6, 0.04, "not_duplicate"),
+            item("n2", "rejected", 8, 0.12, "not_duplicate"),
+            item("n3", "rejected", 8, 0.20, "not_duplicate"),
+            item("u1", "kept", 2, 0.02, "unsure"),
+            item("u2", "kept", 2, 0.02, ""),
+        ]
+
+    def test_normalize_decision_aliases_and_typo(self):
+        self.assertEqual(normalize_decision(" Duplicate "), "duplicate")
+        self.assertEqual(normalize_decision("trùng"), "duplicate")
+        self.assertEqual(normalize_decision("không trùng"),
+                         "not_duplicate")
+        self.assertEqual(normalize_decision("?"), "unsure")
+        self.assertEqual(normalize_decision(""), "")
+        with self.assertRaises(ValueError):
+            normalize_decision("duplicat")
+
+    def test_calibrate_confusion_auc_and_cutoffs(self):
+        result = calibrate_thresholds(
+            self._items(), current={"embedding_distance": 0.072})
+        self.assertEqual((result["labelled"], result["duplicate"],
+                          result["not_duplicate"], result["unsure"],
+                          result["unlabelled"]), (7, 4, 3, 1, 1))
+        conf = result["filter_confusion"]
+        self.assertEqual((conf["kept_duplicate"],
+                          conf["kept_not_duplicate"],
+                          conf["rejected_duplicate"],
+                          conf["rejected_not_duplicate"]), (3, 1, 1, 2))
+        self.assertEqual(conf["precision"], 0.75)
+        self.assertEqual(conf["recall"], 0.75)
+        emb = result["signals"]["embedding_distance"]
+        # pos .01/.03/.05/.09 vs neg .04/.12/.20 -> 10/12 wins.
+        self.assertAlmostEqual(emb["auc"], 10 / 12, places=3)
+        self.assertEqual(emb["current"]["recall"], 0.75)
+        self.assertEqual(emb["at_recall"]["1.00"]["threshold"], 0.09)
+        self.assertEqual(emb["at_recall"]["1.00"]["precision"], 0.8)
+        self.assertIn("distance", result["signals"])
+        self.assertNotIn("nmad16", result["signals"])
+        self.assertTrue(any("minority class" in w
+                            for w in result["warnings"]))
+
+    def test_biased_label_warnings(self):
+        kept_only = [i for i in self._items()
+                     if i["status"] == "kept"
+                     and i["decision"] == "duplicate"]
+        result = calibrate_thresholds(kept_only)
+        self.assertEqual(result["signals"], {})
+        self.assertTrue(any("single-class" in w
+                            for w in result["warnings"]))
+        self.assertTrue(any("kept pairs only" in w
+                            for w in result["warnings"]))
+
+    def test_load_csv_roundtrip_and_errors(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "review.csv")
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=[
+                    "rank", "status", "a", "b", "distance",
+                    "embedding_distance", "color_embedding_distance",
+                    "decision", "notes"])
+                writer.writeheader()
+                writer.writerow({"rank": 1, "status": "kept",
+                                 "a": "train/a.pgm", "b": "test/a.pgm",
+                                 "distance": 2,
+                                 "embedding_distance": 0.03,
+                                 "color_embedding_distance": 0.02,
+                                 "decision": "duplicate", "notes": ""})
+                writer.writerow({"rank": 2, "status": "rejected",
+                                 "a": "train/b.pgm", "b": "test/c.pgm",
+                                 "distance": 8,
+                                 "embedding_distance": 0.4,
+                                 "color_embedding_distance": "",
+                                 "decision": "no", "notes": "khác"})
+            items = load_review_verdicts(path)
+            self.assertEqual(items[0]["color_embedding_distance"], 0.02)
+            self.assertIsNone(items[1]["color_embedding_distance"])
+            self.assertEqual(items[1]["decision"], "not_duplicate")
+            # Duplicate pair rows and typos are errors, not labels.
+            with open(path, "a", encoding="utf-8", newline="") as fh:
+                fh.write("3,kept,train/a.pgm,test/a.pgm,2,0.03,,"
+                         "duplicate,\n")
+            with self.assertRaises(ValueError):
+                load_review_verdicts(path)
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "review.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"items": [
+                    {"a": "x", "b": "y", "status": "kept",
+                     "distance": 0, "decision": "unsure",
+                     "verification": {"embedding_distance": 0.01,
+                                      "nmad16": 3.5}}]}, fh)
+            items = load_review_verdicts(path)
+            self.assertEqual(items[0]["nmad16"], 3.5)
+            self.assertEqual(items[0]["decision"], "unsure")
+
+    def test_cli_review_calibrate(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "review.csv")
+            rows = self._items()
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=[
+                    "status", "a", "b", "distance",
+                    "embedding_distance", "decision"])
+                writer.writeheader()
+                for r in rows:
+                    writer.writerow({k: r[k] for k in writer.fieldnames})
+            out = os.path.join(root, "cal.md")
+            code = cli_main(["review-calibrate", path,
+                             "--current-embedding", "0.072",
+                             "--output", out])
+            self.assertEqual(code, 0)
+            with open(out, encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertIn("--verify-embedding", text)
+            self.assertIn("precision 0.75", text)
+            # No labels at all -> exit 1, still prints the report.
+            for r in rows:
+                r["decision"] = ""
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=[
+                    "status", "a", "b", "distance",
+                    "embedding_distance", "decision"])
+                writer.writeheader()
+                for r in rows:
+                    writer.writerow({k: r[k] for k in writer.fieldnames})
+            self.assertEqual(
+                cli_main(["review-calibrate", path,
+                          "--format", "json",
+                          "--output", os.path.join(root, "c.json")]), 1)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,8 @@ from .hashes import (HASHERS, SEGMENT_WINDOWS, crop_fraction, format_hash,
 from .evidence import Evidence, WindowMatch, explain_images, explain_pair, window_name
 from .scan import ScanReport, scan
 from .review import build_review_queue, export_review_queue
+from .verdicts import (calibrate_thresholds, calibration_to_markdown,
+                       load_review_verdicts, normalize_decision)
 from .datasets import (CIFAR10_CLASSES, cifar10_class_counts,
                        cifar10_record_to_gray, cifar10_record_to_rgb,
                        iter_cifar10_binary)
@@ -22,12 +24,14 @@ from .verify import (VerificationFeatures, WindowSupport,
                      region_embedding, region_embedding_distance,
                      region_gradient_mad, window_support)
 
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 __all__ = [
     "BKTree", "MultiIndex", "UnionFind", "HASHERS", "SEGMENT_WINDOWS",
     "Evidence", "WindowMatch", "explain_images", "explain_pair",
     "window_name",
     "ScanReport", "build_review_queue", "export_review_queue",
+    "calibrate_thresholds", "calibration_to_markdown",
+    "load_review_verdicts", "normalize_decision",
     "crop_fraction", "format_hash", "hamming", "hash_image",
     "hash_image_segments", "load_rgb", "scan", "segment_distance",
     "segment_hashes",

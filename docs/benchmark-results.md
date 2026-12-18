@@ -406,3 +406,25 @@ Nhận xét: ba embedding trả lời ba câu hỏi khác nhau. Luma mù màu ho
 - Chỉ cặp đã giữ, hai thứ tự trùng recall vì bộ lọc đã loại hết dương tính giả trên tập này — khác biệt thứ tự chỉ lộ khi hàng đợi còn cặp biên.
 - Chi phí xuất toàn bộ (89 cặp kèm bị loại): 178 crop BMP + HTML/CSV/JSON = 3.094 KiB, 2,08 giây (23 ms/cặp, gồm đọc lại pixel + crop + resize + ghi BMP). BMP không nén chiếm gần hết dung lượng (~17 KiB/crop 96×96); hộp crop mặc định 192 không phóng to ảnh nhỏ hơn.
 - Giới hạn: một tập tổng hợp, cặp giữ không còn FP nên chưa đo được thứ tự trong vùng giữ-có-FP (CIFAR-10 segment ≤8 + embedding giữ 19 cặp cùng nhãn 1,000 ở v0.10 — cũng sạch; vùng bẩn thật là segment ≤8 chưa kiểm chứng, 701 cặp cùng nhãn 0,455, chưa xuất hàng đợi đo recall@k theo nhãn).
+
+## 15. Hiệu chuẩn ngưỡng từ verdict duyệt tay (v0.16)
+
+`benchmarks/bench_verdict_calibration.py` (~9 giây): ground truth tổng hợp v0.11 (89 ứng viên segment ≤8 + embedding ≤0,072, 39 giữ/50 loại, 40 trồng), người duyệt mô phỏng nhãn theo ground truth ở các ngân sách khác nhau, `calibrate_thresholds` tính confusion bộ lọc, AUC từng tín hiệu, cut-off Youden/F1/recall-target và chấm ngưỡng hiện tại ≤0,072 trên cùng nhãn:
+
+| Ngân sách | Nhãn trùng/không | P/R bộ lọc | AUC embedding | Youden | Cảnh báo |
+|---|---|---|---|---|---|
+| Kiểm toán toàn bộ 89 | 40/49 | 1,000/0,975 | ~1,000 (chồng lấn 1 cặp) | ≤0,0955 P 0,976 R 1,000 | — |
+| Risk top-40 | 40/0 | 1,000/0,975 | — | — | một lớp nhãn |
+| Uncertainty top-40 | 1/39 | 1,000/1,000 | 1,000 | ≤0,0583 | lớp thiểu số <5 |
+| Chỉ cặp giữ 39 | 39/0 | 1,000/1,000 | — | — | một lớp + chỉ phủ cặp giữ |
+| Phân tầng 20+20 | 21/19 | 1,000/1,000 | 1,000 | ≤0,0583 P/R 1,000 | — |
+| Toàn bộ, lật nhãn 5% | 40/49 | 0,949/0,925 | 0,936 | ≤0,0955 P 0,927 R 0,950 | — |
+| Toàn bộ, lật nhãn 10% | 37/52 | 0,795/0,838 | 0,816 | ≤0,0955 P 0,780 R 0,865 | — |
+
+Đọc kết quả:
+
+- **Hàng đợi tốt cho việc này thì mù cho việc kia**: risk xếp 40 cặp trồng lên đầu (v0.15) nên nhãn top-40 một lớp — xác nhận rò rỉ xong nhưng không có nhãn âm nào để đặt cut-off; uncertainty top-40 là 39 nhãn âm + 1 nhãn dương (chính cặp trồng bị loại oan). Hiệu chuẩn cần mẫu cả hai lớp: phân tầng 20 đầu risk + 20 đầu uncertainty cho 21/19 với cùng ngân sách 40.
+- **Mẫu phân tầng vẫn hụt đuôi**: Youden embedding 0,0583 so kiểm toán toàn bộ 0,0955 vì cặp trồng khó nhất không vào mẫu; áp 0,0583 cho lần quét sau sẽ lại loại oan đúng loại cặp đó. Cut-off từ mẫu thiên lệch là hướng chỉnh, không phải ngưỡng chốt — công cụ ghi cảnh báo tương ứng khi mẫu một lớp/thiểu số/chỉ-cặp-giữ.
+- **Khoảng cách Hamming cũng hiệu chuẩn được**: AUC 0,998, Youden ≤4 (P 1,000 R 0,975 trên kiểm toán toàn bộ) — chặt hơn ngưỡng quét ≤8 vì ứng viên đã qua tiền điều kiện segment; đừng áp ngược cut-off này làm ngưỡng quét mà không tính recall ứng viên ngoài hàng đợi.
+- **Nhãn nhiễu**: lật 5–10% nhãn kéo AUC và precision đo được xuống mạnh nhưng Youden không đổi (≤0,0955) — vị trí cut-off bền với lỗi duyệt ngẫu nhiên, điểm số tóm tắt thì không. Lỗi hệ thống (người duyệt coi bản sửa màu là không trùng) sẽ dịch cut-off thật; đó là định nghĩa "trùng" của dataset, không phải nhiễu.
+- Giới hạn: người duyệt mô phỏng = ground truth tổng hợp; nhãn thật có vùng xám (unsure) và thiên lệch theo loại biến đổi chưa đo. Bước tiếp: hàng đợi vùng bẩn CIFAR-10 segment ≤8 chưa kiểm chứng (701 cặp, cùng nhãn 0,455) để đo hiệu chuẩn trên nhãn proxy thật.

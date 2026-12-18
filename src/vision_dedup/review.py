@@ -222,7 +222,17 @@ def export_review_queue(report, out_dir: str, *,
     with open(os.path.join(out_dir, "review.json"), "w",
               encoding="utf-8") as fh:
         json.dump({"root": report.root, "method": report.method,
-                   "threshold": report.threshold, "order": order,
+                   "threshold": report.threshold,
+                   "verify": {
+                       "embedding_max": report.verify_embedding_max,
+                       "nmad16_max": report.verify_nmad_max,
+                       "color_embedding_max":
+                           report.verify_color_embedding_max,
+                       "opponent_embedding_max":
+                           report.verify_opponent_embedding_max,
+                       "coeffs": report.verify_coeffs,
+                       "size": report.verify_size},
+                   "order": order,
                    "include_rejected": include_rejected,
                    "items": items}, fh, ensure_ascii=False, indent=2)
         fh.write("\n")
@@ -230,6 +240,8 @@ def export_review_queue(report, out_dir: str, *,
     fields = ["rank", "status", "leakage", "cross_split", "a", "split_a",
               "b", "split_b", "distance", "uncertainty", "relation",
               "window_a", "window_b", "embedding_distance", "nmad16",
+              "color_embedding_distance",
+              "opponent_embedding_distance",
               "crop_a", "crop_b", "decision", "notes"]
     with open(os.path.join(out_dir, "review.csv"), "w", encoding="utf-8",
               newline="") as fh:
@@ -243,6 +255,10 @@ def export_review_queue(report, out_dir: str, *,
                 "relation": ev.get("relation"),
                 "embedding_distance": v.get("embedding_distance"),
                 "nmad16": v.get("nmad16"),
+                "color_embedding_distance":
+                    v.get("color_embedding_distance"),
+                "opponent_embedding_distance":
+                    v.get("opponent_embedding_distance"),
             })
 
     rows = []
@@ -291,8 +307,11 @@ def export_review_queue(report, out_dir: str, *,
         "<h1>Hàng đợi duyệt tay / manual review queue</h1>"
         f"<p>{len(items)} cặp · method {html.escape(report.method)} · "
         f"ngưỡng ≤ {report.threshold} · thứ tự {html.escape(order)}. "
-        "Điền verdict vào cột <code>decision</code>/<code>notes</code> "
-        "trong <code>review.csv</code>.</p>"
+        "Điền verdict vào cột <code>decision</code> "
+        "(<code>duplicate</code> / <code>not_duplicate</code> / "
+        "<code>unsure</code>) và <code>notes</code> trong "
+        "<code>review.csv</code>, rồi chạy <code>vision-dedup "
+        "review-calibrate review.csv</code> để hiệu chuẩn ngưỡng.</p>"
         + "".join(rows) + "</body></html>\n")
     with open(os.path.join(out_dir, "index.html"), "w",
               encoding="utf-8") as fh:
