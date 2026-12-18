@@ -18,6 +18,10 @@ from vision_dedup.hashes import (HASHERS, SEGMENT_WINDOWS,  # noqa: E402
 from vision_dedup.evidence import (compose_rect, explain_images,  # noqa: E402
                                    explain_pair, window_name)
 from vision_dedup.scan import scan                           # noqa: E402
+from vision_dedup.datasets import (CIFAR10_CLASSES,          # noqa: E402
+                                   cifar10_class_counts,
+                                   cifar10_record_to_gray,
+                                   iter_cifar10_binary)
 
 
 class TestHashes(unittest.TestCase):
@@ -480,6 +484,82 @@ class TestHashSpeedOptimisations(unittest.TestCase):
                 hasher([[]])
         with self.assertRaises(ValueError):
             segment_hashes([])
+
+
+class TestCifar10BinaryReader(unittest.TestCase):
+    def _record(self, label, r, g, b):
+        return bytes([label]) + bytes([r]) * 1024 + bytes([g]) * 1024 \
+            + bytes([b]) * 1024
+
+    def _write_dataset(self, root, train_records, test_records):
+        # Five train batches; put everything in batch 1, rest empty.
+        with open(os.path.join(root, "data_batch_1.bin"), "wb") as fh:
+            fh.write(b"".join(train_records))
+        for i in range(2, 6):
+            open(os.path.join(root, f"data_batch_{i}.bin"), "wb").close()
+        with open(os.path.join(root, "test_batch.bin"), "wb") as fh:
+            fh.write(b"".join(test_records))
+
+    def test_record_to_gray_luma_weights(self):
+        gray = cifar10_record_to_gray(self._record(3, 100, 150, 200))
+        self.assertEqual((len(gray), len(gray[0])), (32, 32))
+        self.assertAlmostEqual(gray[0][0],
+                               0.299 * 100 + 0.587 * 150 + 0.114 * 200)
+        # Pure red/green/blue pin each weight separately.
+        self.assertAlmostEqual(
+            cifar10_record_to_gray(self._record(0, 255, 0, 0))[5][5],
+            0.299 * 255)
+        self.assertAlmostEqual(
+            cifar10_record_to_gray(self._record(0, 0, 255, 0))[5][5],
+            0.587 * 255)
+        self.assertAlmostEqual(
+            cifar10_record_to_gray(self._record(0, 0, 0, 255))[5][5],
+            0.114 * 255)
+
+    def test_record_wrong_size_rejected(self):
+        with self.assertRaises(ValueError):
+            cifar10_record_to_gray(b"\x00" * 3072)
+
+    def test_iter_splits_indices_labels_raw(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_dataset(
+                root,
+                [self._record(1, 10, 20, 30), self._record(2, 40, 50, 60)],
+                [self._record(9, 70, 80, 90)])
+            rows = list(iter_cifar10_binary(root))
+        self.assertEqual([(s, i, lab) for s, i, lab, _g, _r in rows],
+                         [("train", 0, 1), ("train", 1, 2),
+                          ("test", 0, 9)])
+        self.assertEqual(len(rows[0][4]), 3072)
+        self.assertEqual(rows[0][4][0], 10)      # red plane first
+        self.assertEqual(rows[0][4][1024], 20)   # then green
+        self.assertEqual(rows[0][4][2048], 30)   # then blue
+
+    def test_iter_rejects_truncated_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_dataset(root, [self._record(1, 0, 0, 0) + b"x"],
+                                [])
+            with self.assertRaises(ValueError):
+                list(iter_cifar10_binary(root))
+
+    def test_iter_missing_file_raises(self):
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(FileNotFoundError):
+                list(iter_cifar10_binary(root))
+
+    def test_class_counts(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_dataset(
+                root,
+                [self._record(1, 0, 0, 0), self._record(1, 0, 0, 0),
+                 self._record(4, 0, 0, 0)],
+                [self._record(9, 0, 0, 0)])
+            counts = cifar10_class_counts(root)
+        self.assertEqual(len(CIFAR10_CLASSES), 10)
+        self.assertEqual(counts["train"][1], 2)
+        self.assertEqual(counts["train"][4], 1)
+        self.assertEqual(counts["test"][9], 1)
+        self.assertEqual(sum(counts["train"]), 3)
 
 
 if __name__ == "__main__":

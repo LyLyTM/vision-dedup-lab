@@ -2,7 +2,7 @@
 
 **Tìm ảnh trùng / gần trùng và rò rỉ train–val–test trong dataset thị giác máy tính** bằng perceptual hash (aHash / dHash / pHash / **segment hash chống crop**) kết hợp **multi-index hashing** — tìm kiếm chính xác trong không gian Hamming mà không cần so sánh mọi cặp ảnh.
 
-> **English summary:** A zero-dependency Python tool that finds exact/near-duplicate images and train/val/test leakage in image datasets. It implements aHash, dHash and pHash from scratch, and searches 64-bit hashes with multi-index hashing (Norouzi et al., TPAMI 2014) instead of O(n²) pairwise comparison — measured ~119× fewer Hamming-distance evaluations than brute force at n=22,000, with results verified identical to brute force. v0.2 adds crop-resistant segment hashing (window pHash ladder, min-over-window-pairs distance): centre/corner crops that move the global pHash 23–34 bits (recall 0) are caught at threshold 8. v0.3 adds an incremental hash cache (JSON, keyed by path+size+mtime). v0.4 adds edge strips (full-width/full-height bands, 35 windows total): wide/tall aspect-ratio crops and edge-flush crops, previously recall 0.05–0.65, now reach recall 1.000 at threshold 8 on the synthetic benchmark, at a measured false-positive cost of 0.0034; the cache amortises the hashing cost (60-image re-scan 19.8 s cold → 0.58 s warm). v0.5 adds an evidence trail: instead of a bare similarity score, each segment-mode pair explains *how* it matches — same frame, crop of the other (with the crop rectangle recovered by window composition), or shared sub-region — measured at 0.90–1.00 relation accuracy and 0.85–0.95 crop-rectangle IoU on transformation chains, with no relation claimed for unrelated pairs. v0.6 makes hashing ~8.7x faster with bit-for-bit identical hashes (low-frequency-only DCT, in-place window resize, int.bit_count). Ships with a CLI (Markdown/JSON reports, CI-friendly exit code), unit tests, a reproducible synthetic benchmark, and a demo.
+> **English summary:** A zero-dependency Python tool that finds exact/near-duplicate images and train/val/test leakage in image datasets. It implements aHash, dHash and pHash from scratch, and searches 64-bit hashes with multi-index hashing (Norouzi et al., TPAMI 2014) instead of O(n²) pairwise comparison — measured ~119× fewer Hamming-distance evaluations than brute force at n=22,000, with results verified identical to brute force. v0.2 adds crop-resistant segment hashing (window pHash ladder, min-over-window-pairs distance): centre/corner crops that move the global pHash 23–34 bits (recall 0) are caught at threshold 8. v0.3 adds an incremental hash cache (JSON, keyed by path+size+mtime). v0.4 adds edge strips (full-width/full-height bands, 35 windows total): wide/tall aspect-ratio crops and edge-flush crops, previously recall 0.05–0.65, now reach recall 1.000 at threshold 8 on the synthetic benchmark, at a measured false-positive cost of 0.0034; the cache amortises the hashing cost (60-image re-scan 19.8 s cold → 0.58 s warm). v0.5 adds an evidence trail: instead of a bare similarity score, each segment-mode pair explains *how* it matches — same frame, crop of the other (with the crop rectangle recovered by window composition), or shared sub-region — measured at 0.90–1.00 relation accuracy and 0.85–0.95 crop-rectangle IoU on transformation chains, with no relation claimed for unrelated pairs. v0.6 makes hashing ~8.7x faster with bit-for-bit identical hashes (low-frequency-only DCT, in-place window resize, int.bit_count). v0.7 benchmarks on real data: a full CIFAR-10 leakage scan (60,000 images, binary-release reader included) flags 3.58% of test images at pHash radius 8 — close to the 3.3% near-duplicate rate Barz & Denzler (2020) verified manually with CNN features — with same-label rate 0.895 (0.984 at radius 6), while aHash collapses on 32x32 photos (740,908 cross pairs at radius 8, same-label 0.295) and no exact pixel duplicate exists anywhere in the dataset. Ships with a CLI (Markdown/JSON reports, CI-friendly exit code), unit tests, a reproducible synthetic benchmark, and a demo.
 
 ## Vì sao cần?
 
@@ -105,6 +105,32 @@ vision-dedup explain anh_goc.jpg anh_bi_crop.jpg --format json
 
 Cache hash cũ dùng lại được nguyên vẹn vì giá trị hash không đổi. Giới hạn còn lại: vẫn Python thuần — ảnh lớn thật vẫn tốn chi phí giải mã + resize cửa sổ đầu tiên, và so sánh mọi cặp segment vẫn là 1.225 khoảng cách Hamming mỗi cặp ảnh.
 
+## v0.7 — Benchmark dataset thật: quét rò rỉ CIFAR-10 (60.000 ảnh)
+
+Mọi benchmark trước đều dùng ảnh tổng hợp. v0.7 chạy trên dataset thật có rò rỉ đã được kiểm chứng độc lập: Barz & Denzler (2020, *Do We Train on Test Data? Purging CIFAR of Near-Duplicates*, J. Imaging 6(6):41) dùng láng giềng gần trong không gian đặc trưng CNN + kiểm tra tay và thấy **3,3% ảnh test CIFAR-10 có bản trùng trong train** (286 ảnh), cộng 39 bản trùng trong nội bộ test. Câu hỏi: hash nhận thức 64-bit không thư viện thấy được bao nhiêu trong số đó, ở bán kính nào, và khi nào bắt đầu báo động giả?
+
+Kèm theo là module đọc CIFAR-10 bản binary (`vision_dedup.datasets.iter_cifar10_binary`, stream từng record 3.073 byte, luma ITU-R 601-2 như Pillow `convert("L")`; dataset không đóng gói kèm — tự tải từ trang CIFAR rồi trỏ đường dẫn). Benchmark: `python3 benchmarks/bench_cifar10.py /path/to/cifar-10-batches-bin` (~4 phút; hash pHash 687 µs/ảnh, aHash/dHash ~40 µs/ảnh). Chi tiết đầy đủ ở [`docs/benchmark-results.md`](docs/benchmark-results.md) mục 6.
+
+Kết quả chính (cặp test→train theo bán kính Hamming):
+
+| Hash | r≤4 | r≤6 | r≤8 | r≤10 |
+|---|---|---|---|---|
+| pHash: ảnh test bị chạm | 102 (1,02%) | 185 (1,85%) | **358 (3,58%)** | 951 (9,51%) |
+| pHash: tỉ lệ cùng nhãn của cặp | 1,000 | 0,984 | 0,895 | 0,686 |
+| dHash: ảnh test bị chạm | 48 | 106 | 198 | 506 |
+| dHash: tỉ lệ cùng nhãn | 1,000 | 0,863 | 0,629 | 0,401 |
+| aHash: ảnh test bị chạm | 1.426 | 2.937 | 4.956 | 7.045 |
+| aHash: tỉ lệ cùng nhãn | 0,374 | 0,333 | 0,295 | 0,260 |
+
+- **pHash ở r≤8 chạm 3,58% ảnh test — sát con số 3,3% kiểm chứng tay của Barz & Denzler**, nhưng không nên đọc là "bắt đúng 286 ảnh đó": ở r≤6 độ chính xác cao (cùng nhãn 0,984, lệch pixel trung vị ~17–21 so với cặp ngẫu nhiên 69,8) mà mới chạm 1,85%; nới tới 8 thì chạm đủ thang 3,3% nhưng khoảng 1/10 cặp đã khác nhãn. r≥10 là vùng báo động giả (9,51% ảnh test, cùng nhãn 0,686; r≤12 chạm 31,91%).
+- **Không tồn tại một cặp trùng pixel tuyệt đối nào** trong cả 60.000 ảnh (SHA-1 byte RGB), và ngay cặp pHash distance 0 cũng lệch pixel trung vị 16,1/255 — trùng lặp CIFAR là bản crop/encode lại từ Tiny Images, không phải bản sao. Kiểm chứng bằng pixel MAD vì thế yếu ở 32×32: không cặp nào MAD<5 kể cả ở distance 0.
+- **aHash sụp hoàn toàn trên ảnh thật 32×32**: 740.908 cặp cross-split ở r≤8 (pHash: 505), cùng nhãn 0,295 — ngưỡng trung bình 8×8 không còn thông tin ở độ phân giải này. dHash sạch hơn kỳ vọng nhưng vẫn thua pHash ở mọi bán kính. Khuyến nghị thực tế từ số liệu: pHash r≤6 cho danh sách "gần chắc chắn trùng", r≤8 cho danh sách rà soát tay, đừng dùng aHash cho ảnh nhỏ.
+- Nội bộ split ở r≤8: train 1.335 cặp chạm 1.765 ảnh (cùng nhãn 0,880), test 47 cặp chạm 87 ảnh (0,915) — cùng thang với 39 bản trùng nội bộ test của Barz & Denzler.
+- Biến đổi trên 300 ảnh test thật: quang học (sáng/tương phản/nhiễu/mờ/lượng tử hóa 16 mức/hạ 16 rồi nâng 32) pHash toàn cục recall@8 = 0,997–1,000 như ảnh tổng hợp; crop thì segment hash trên ảnh thật 32×32 yếu hơn tổng hợp rõ rệt — crop tâm 75% recall@8 0,933, crop góc 66% chỉ 0,783 (tổng hợp: 1,000) vì cửa sổ ở 32px lượng tử hóa thô; riêng dải ngang 70% segment distance đúng 0,000 vì thang cửa sổ 0,64 và hợp cửa sổ 0,70×0,88 cùng lượng tử hóa về một biên nguyên. False positive segment giữa ảnh khác nhau: 1/44.850 cặp ≤8.
+- Multi-index ở quy mô thật: truy vấn test→train r≤12 chỉ 2.915 lần tính khoảng cách/truy vấn so với 50.000 brute force (17×; ở r≤8 nội bộ train là 665/truy vấn, 75×), và khớp brute force tuyệt đối trên tập con kiểm chứng 1.000×5.000.
+- Chi tiết vui: mọi pHash ở đây có đúng 32 bit bật (31/63 hệ số AC trên trung vị + DC), nên khoảng cách Hamming giữa hai pHash **luôn chẵn** — histogram khoảng cách gần nhất chỉ có {0, 2, 4, 6, 8, 10, 12}. Bán kính lẻ không mua thêm gì.
+
+
 ## Cài đặt & dùng
 
 Không phụ thuộc thư viện ngoài cho PGM/PPM; cài thêm Pillow để đọc JPEG/PNG/…:
@@ -152,12 +178,13 @@ PYTHONPATH=src python3 examples_demo.py
 ## Kiểm chứng
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests   # 35 test
+PYTHONPATH=src python3 -m unittest discover -s tests   # 41 test
 PYTHONPATH=src python3 benchmarks/bench.py             # sinh lại docs/benchmark-results.md
 python3 benchmarks/bench_hash_speed.py                 # v0.6 vs trước-v0.6, tự assert hash giống hệt
+python3 benchmarks/bench_cifar10.py <cifar-10-batches-bin>  # v0.7 quét rò rỉ CIFAR-10 thật (~4 phút)
 ```
 
-Test bao gồm: tối ưu tốc độ v0.6 không đổi hash (DCT khối thấp vs DCT đầy đủ, segment tại chỗ vs crop-rồi-hash, Hamming/`segment_distance` vs reference, ảnh rỗng bị từ chối), evidence trail khớp biến đổi thật (cùng khung/crop tâm/crop wide/cả hai reframe/không liên quan, khung crop trong một thang, CLI `explain`, evidence trong báo cáo scan), tính đúng của cả ba hash, segment hash bắt được crop tâm/góc/wide/tall/sát cạnh mà pHash toàn cục bỏ sót (kể cả quét rò rỉ ảnh bị crop lọt split), multi-index và BK-tree khớp brute force ở nhiều bán kính (kể cả bán kính lớn rơi về quét tuyến tính), phát hiện rò rỉ + file hỏng khi quét, cache tăng dần (dùng lại toàn bộ, file đổi/xóa, cache hỏng/khác method/thang cửa sổ cũ), và mã thoát CI.
+Test bao gồm: reader CIFAR-10 binary (trọng số luma từng kênh, split/index/nhãn/raw bytes, file cắt cụt/thiếu bị từ chối, histogram nhãn), tối ưu tốc độ v0.6 không đổi hash (DCT khối thấp vs DCT đầy đủ, segment tại chỗ vs crop-rồi-hash, Hamming/`segment_distance` vs reference, ảnh rỗng bị từ chối), evidence trail khớp biến đổi thật (cùng khung/crop tâm/crop wide/cả hai reframe/không liên quan, khung crop trong một thang, CLI `explain`, evidence trong báo cáo scan), tính đúng của cả ba hash, segment hash bắt được crop tâm/góc/wide/tall/sát cạnh mà pHash toàn cục bỏ sót (kể cả quét rò rỉ ảnh bị crop lọt split), multi-index và BK-tree khớp brute force ở nhiều bán kính (kể cả bán kính lớn rơi về quét tuyến tính), phát hiện rò rỉ + file hỏng khi quét, cache tăng dần (dùng lại toàn bộ, file đổi/xóa, cache hỏng/khác method/thang cửa sổ cũ), và mã thoát CI.
 
 ## Cấu trúc
 
@@ -167,6 +194,7 @@ src/vision_dedup/
   index.py    MultiIndex (multi-index hashing), BKTree (baseline so sánh), UnionFind
   evidence.py evidence trail: suy luận quan hệ + khung crop bằng phép hợp cửa sổ
   scan.py     quét dataset, gom cụm trùng, phát hiện rò rỉ split, báo cáo MD/JSON
+  datasets.py reader CIFAR-10 binary (stream record, luma ITU-R 601-2)
   cli.py      giao diện dòng lệnh
 benchmarks/   ảnh tổng hợp xác định theo seed + benchmark độ bền/tốc độ
 tests/        unit test
@@ -181,7 +209,7 @@ docs/         kết quả benchmark sinh tự động
 - [x] Evidence trail: giải thích quan hệ biến đổi + khung crop thay vì điểm số trần — xong ở v0.5
 - [ ] Tùy chọn embedding (CLIP/DINO) cho trùng lặp ngữ nghĩa, đối chiếu với hash cổ điển
 - [x] Tối ưu tốc độ hash (DCT khối tần số thấp, resize tại chỗ, `bit_count`) — xong ở v0.6, nhanh ~8,7×, hash giống hệt
-- [ ] Benchmark trên dataset thật công khai
+- [x] Benchmark trên dataset thật công khai — xong ở v0.7 (CIFAR-10, xem mục trên)
 
 ## Giấy phép
 

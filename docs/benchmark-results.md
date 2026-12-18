@@ -139,3 +139,27 @@ Sinh bởi `benchmarks/bench_hash_speed.py` (12 ảnh tổng hợp 96×96, cùng
 | `segment_distance` (1.225 cặp) | 140 µs | 923 µs | 6,6× |
 
 Nguyên nhân: pHash chỉ đọc góc tần số thấp 8×8 của DCT 32×32 (10.240 thay vì 65.536 phép nhân-cộng, giữ nguyên thứ tự cộng từng hệ số), cửa sổ segment được resize tại chỗ thay vì sao chép crop, và Hamming dùng `int.bit_count()`. Giá trị hash không đổi nên cache quét tăng dần cũ vẫn dùng được.
+
+## 6. Dataset thật: quét rò rỉ CIFAR-10 (v0.7)
+
+Sinh bởi `benchmarks/bench_cifar10.py <cifar-10-batches-bin>` (bản binary chính thức từ trang CIFAR, 50.000 train + 10.000 test, ảnh 32×32; tổng 249 giây trên máy đo). Mốc đối chiếu độc lập: Barz & Denzler (2020) kiểm chứng tay bằng đặc trưng CNN thấy 286 ảnh test (3,3%) có bản trùng trong train và 39 bản trùng nội bộ test. Hash: pHash 687 µs/ảnh (41,2 giây/60k), aHash 38 µs, dHash 41 µs. Trùng pixel tuyệt đối (SHA-1 byte RGB): **0 cặp** ở mọi split và cross-split.
+
+Cặp cross-split test→train theo bán kính (multi-index chính xác; số lần tính khoảng cách/truy vấn ở bán kính lớn nhất của từng hash: aHash 8.100,8 @r≤10, dHash 681,4 @r≤10, pHash 2.915,4 @r≤12, brute force 50.000):
+
+| Hash | r≤0 | r≤2 | r≤4 | r≤6 | r≤8 | r≤10 | r≤12 |
+|---|---|---|---|---|---|---|---|
+| pHash cặp / ảnh test / cùng nhãn | 4 / 4 / 1,000 | 43 / 39 / 1,000 | 121 / 102 / 1,000 | 246 / 185 / 0,984 | 505 / 358 (3,58%) / 0,895 | 1.568 / 951 / 0,686 | 6.917 / 3.191 / 0,468 |
+| dHash cặp / ảnh test / cùng nhãn | 2 / 2 / 1,000 | 16 / 16 / 1,000 | 52 / 48 / 1,000 | 139 / 106 / 0,863 | 377 / 198 / 0,629 | 1.477 / 506 / 0,401 | — |
+| aHash cặp / ảnh test / cùng nhãn | 983 / 116 / 0,574 | 14.322 / 561 / 0,438 | 76.122 / 1.426 / 0,374 | 269.906 / 2.937 / 0,333 | 740.908 / 4.956 / 0,295 | 1.722.116 / 7.045 / 0,260 | — |
+
+Khoảng cách pHash gần nhất từ test vào train: histogram {0: 4, 2: 35, 4: 63, 6: 83, 8: 173, 10: 593, 12: 2.240}, 6.809 ảnh test không có láng giềng ≤12. Mọi khoảng cách đều chẵn vì mọi pHash có đúng 32 bit bật (31/63 hệ số AC trên trung vị + DC). Đồng thuận nhãn của láng giềng gần nhất theo khoảng cách: 0–4: 1,000; 5–6: 0,952; 7–8: 0,757; 9–10: 0,503; 11–12: 0,294.
+
+Nội bộ split pHash r≤8: train 1.335 cặp / 1.765 ảnh / cùng nhãn 0,880 (665,4 eval/truy vấn); test 47 cặp / 87 ảnh / 0,915 (134,1 eval/truy vấn).
+
+Kiểm chứng pixel (MAD = lệch tuyệt đối trung bình mỗi kênh, 0–255; cặp ngẫu nhiên trung vị 69,8, p10 50,8): cặp cross-split pHash distance 0–2 MAD trung vị 16,1 (p10/p90 11,1/25,2, MAD<15: 0,395); 3–4: 17,5 (0,346); 5–6: 20,8 (0,216); 7–8: 31,9 (0,127); 9–10: 48,3 (0,020); 11–12: 54,2 (0,004). Không cặp nào MAD<5 ở bất kỳ khoảng cách nào — trùng lặp CIFAR là bản crop/encode lại, kiểm chứng pixel thuần không thay được kiểm tra tay/đặc trưng.
+
+Multi-index khớp brute force tuyệt đối trên 1.000 truy vấn test × 5.000 train ở r=10 (assert trong benchmark), 65,9 eval/truy vấn so với 5.000.
+
+Biến đổi trên 300 ảnh test thật (mẫu cách đều): sáng+25 / tương phản 1,25 / nhiễu σ8 / mờ 3×3 / lượng tử hóa 16 mức / hạ 16 nâng 32 — pHash toàn cục khoảng cách trung bình 0,59/1,01/1,90/0,62/1,57/0,93, recall@8 1,000/1,000/0,997/1,000/1,000/1,000. Crop: tâm 75% toàn cục 22,77 recall@8 0,000, segment 6,24 recall@8 0,933; góc 66% toàn cục 30,45/0,000, segment 7,17/0,783; dải ngang 70% toàn cục 17,87/0,023, segment 0,00/1,000 (thang cửa sổ 0,64 và hợp 0,70×0,88 cùng lượng tử hóa về một biên nguyên ở 32px); crop75+sáng+nhiễu segment 6,47/0,937. False positive giữa ảnh thật khác nhau: segment 1/44.850 cặp ≤8 (khoảng cách segment tối thiểu mỗi ảnh trung bình 13,41), pHash toàn cục 0/299 ảnh có láng giềng ≤8 trong mẫu (tối thiểu trung bình 20,78, min 14).
+
+Nhận xét: thang 3,58% ở r≤8 khớp thang 3,3% của Barz & Denzler nhưng thành phần khác nhau — r≤6 là vùng độ chính xác cao (1,85% ảnh test), phần 6<distance≤8 đã lẫn ~1/4 cặp khác nhãn theo đồng thuận láng giềng gần nhất. aHash không dùng được cho ảnh 32×32. Segment hash giữ được ưu thế chống crop trên ảnh thật nhưng recall thấp hơn hẳn ảnh tổng hợp (0,78–0,93 so với 1,000) vì cửa sổ lượng tử hóa thô ở độ phân giải nhỏ.
