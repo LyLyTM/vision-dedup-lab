@@ -44,6 +44,11 @@ from vision_dedup.verify import (color_embedding, embedding_distance,  # noqa: E
                                  region_embedding_distance,
                                  region_opponent_embedding_distance,
                                  region_gradient_mad, window_support)
+from vision_dedup.ranking import (average_precision,  # noqa: E402
+                                  budget_for_recall, calibration_bins,
+                                  evaluate_rankings,
+                                  precision_recall_at_k,
+                                  ranking_to_markdown)
 from vision_dedup.twostage import (SegmentMatch, region_mad,  # noqa: E402
                                    segment_index_search,
                                    segment_match_search, two_stage_search,
@@ -1911,6 +1916,106 @@ class CleanupPlanTest(unittest.TestCase):
                 "--sweep-score", "opponent_embedding_distance",
                 "--sweep-thresholds", "0.02,0.1",
                 "--format", "json"]), 0)
+
+
+class TestRanking(unittest.TestCase):
+    def test_precision_recall_at_k_and_budget(self):
+        labels = [True, False, True, True, False, True]
+        rows = precision_recall_at_k(labels, ks=[2, 4, 100])
+        self.assertEqual([(r["k"], r["reviewed"], r["tp"]) for r in rows],
+                         [(2, 2, 1), (4, 4, 3), (100, 6, 4)])
+        self.assertEqual(rows[0]["precision"], 0.5)
+        self.assertEqual(rows[1]["recall"], 0.75)
+        # Budget past the queue reviews the whole queue, precision
+        # is over what was reviewed, not the requested k.
+        self.assertAlmostEqual(rows[2]["precision"], 4 / 6, places=4)
+        self.assertEqual(budget_for_recall(labels),
+                         {"0.50": 3, "0.90": 6, "1.00": 6})
+        # No positive: recall/AP undefined (None), never a fake 0.
+        self.assertIsNone(precision_recall_at_k([False], [1])[0]["recall"])
+        self.assertIsNone(average_precision([False, False]))
+        self.assertEqual(budget_for_recall([False])["0.50"], None)
+
+    def test_average_precision_exact(self):
+        # Positives at ranks 1, 3, 4: (1/1 + 2/3 + 3/4) / 3.
+        self.assertAlmostEqual(
+            average_precision([True, False, True, True]),
+            (1 + 2 / 3 + 3 / 4) / 3, places=4)
+        self.assertEqual(average_precision([True, True, False]), 1.0)
+        with self.assertRaises(ValueError):
+            precision_recall_at_k([True], ks=[0])
+        with self.assertRaises(ValueError):
+            precision_recall_at_k(["yes"], ks=[1])
+
+    def test_calibration_bins_edges_and_quantiles(self):
+        scores = [0.0, 0.1, 0.2, 0.3, 0.4, 0.9]
+        labels = [True, True, False, True, False, False]
+        rows = calibration_bins(scores, labels,
+                                edges=[0.0, 0.25, 0.5, 1.0])
+        self.assertEqual([(r["count"], r["positives"]) for r in rows],
+                         [(3, 2), (2, 1), (1, 0)])
+        self.assertAlmostEqual(rows[0]["rate"], 2 / 3, places=4)
+        # Last bin includes its right edge; outside is an error,
+        # not a silent drop.
+        self.assertEqual(calibration_bins([1.0], [True],
+                                          edges=[0.0, 1.0])[0]["count"], 1)
+        with self.assertRaises(ValueError):
+            calibration_bins([2.0], [True], edges=[0.0, 1.0])
+        with self.assertRaises(ValueError):
+            calibration_bins(["0.1"], [True])
+        q = calibration_bins(scores, labels, n_bins=3)
+        self.assertEqual([r["count"] for r in q], [2, 2, 2])
+        self.assertEqual((q[0]["lo"], q[0]["hi"]), (0.0, 0.1))
+
+    def test_evaluate_rankings_missing_reverse_and_ties(self):
+        items = [
+            {"label": True, "dist": 2, "support": 1},
+            {"label": False, "dist": 8, "support": 9},
+            {"label": True, "dist": 2, "support": 5},
+            {"label": None, "dist": 0, "support": 99},
+            {"label": False, "dist": None, "support": 3},
+        ]
+        result = evaluate_rankings(
+            items, label_key="label", score_keys=["dist", "support"],
+            ks=[2], n_bins=2, reverse_keys=["support"])
+        self.assertEqual((result["labelled"], result["unlabelled"],
+                          result["positives"]), (4, 1, 2))
+        self.assertEqual(result["prevalence"], 0.5)
+        dist = result["signals"]["dist"]
+        self.assertEqual((dist["n"], dist["missing"],
+                          dist["distinct_scores"]), (3, 1, 2))
+        self.assertEqual(dist["at_k"][0]["precision"], 1.0)
+        # Reverse signal: larger support first puts a negative on
+        # top here -- the flag must really flip the order.
+        support = result["signals"]["support"]
+        self.assertEqual(support["at_k"][0]["tp"], 1)
+        self.assertIn("P@2/R@2", ranking_to_markdown(result))
+        with self.assertRaises(ValueError):
+            evaluate_rankings([{"label": True, "dist": "2"}],
+                              label_key="label", score_keys=["dist"])
+
+    def test_cli_review_rank(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "review.csv")
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=[
+                    "rank", "a", "b", "decision", "distance",
+                    "opponent_embedding_distance"])
+                writer.writeheader()
+                for rank, decision, dist, emb in [
+                        (1, "duplicate", 2, 0.01),
+                        (2, "not_duplicate", 8, 0.30),
+                        (3, "duplicate", 4, 0.02),
+                        (4, "unsure", 6, 0.10)]:
+                    writer.writerow({
+                        "rank": rank, "a": f"train/{rank}.pgm",
+                        "b": f"test/{rank}.pgm", "decision": decision,
+                        "distance": dist,
+                        "opponent_embedding_distance": emb})
+            self.assertEqual(cli_main([
+                "review-rank", path, "--ks", "1,2",
+                "--format", "json"]), 0)
+            self.assertEqual(cli_main(["review-rank", path]), 0)
 
 
 if __name__ == "__main__":

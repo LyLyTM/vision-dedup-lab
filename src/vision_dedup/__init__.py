@@ -13,6 +13,9 @@ from .cleanup import (actions_by_split, build_cleanup_plan,
                     sweep_cleanup_plans_by_threshold)
 from .verdicts import (calibrate_thresholds, calibration_to_markdown,
                        load_review_verdicts, normalize_decision)
+from .ranking import (average_precision, budget_for_recall,
+                      calibration_bins, evaluate_rankings,
+                      precision_recall_at_k, ranking_to_markdown)
 from .datasets import (CIFAR10_CLASSES, cifar10_class_counts,
                        cifar10_record_to_gray, cifar10_record_to_rgb,
                        iter_cifar10_binary)
@@ -28,7 +31,7 @@ from .verify import (VerificationFeatures, WindowSupport,
                      region_embedding, region_embedding_distance,
                      region_gradient_mad, window_support)
 
-__version__ = "0.19.0"
+__version__ = "0.20.0"
 __all__ = [
     "BKTree", "MultiIndex", "UnionFind", "HASHERS", "SEGMENT_WINDOWS",
     "Evidence", "WindowMatch", "explain_images", "explain_pair",
@@ -39,6 +42,9 @@ __all__ = [
     "sweep_cleanup_plans_by_threshold",
     "calibrate_thresholds", "calibration_to_markdown",
     "load_review_verdicts", "normalize_decision",
+    "average_precision", "budget_for_recall", "calibration_bins",
+    "evaluate_rankings", "precision_recall_at_k",
+    "ranking_to_markdown",
     "crop_fraction", "format_hash", "hamming", "hash_image",
     "hash_image_segments", "load_rgb", "scan", "segment_distance",
     "segment_hashes",

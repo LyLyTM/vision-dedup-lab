@@ -1,4 +1,4 @@
-"""Command-line interface: `vision-dedup scan|hash|explain|review-calibrate|cleanup-plan`."""
+"""Command-line interface: `vision-dedup scan|hash|explain|review-calibrate|review-rank|cleanup-plan`."""
 from __future__ import annotations
 
 import argparse
@@ -12,8 +12,9 @@ from .cleanup import (build_cleanup_plan, cleanup_to_markdown,
                       export_cleanup_plan, percolation_cliff,
                       sweep_cleanup_plans_by_threshold)
 from .review import export_review_queue
-from .verdicts import (calibrate_thresholds, calibration_to_markdown,
-                       load_review_verdicts)
+from .ranking import evaluate_rankings, ranking_to_markdown
+from .verdicts import (SIGNALS, calibrate_thresholds,
+                       calibration_to_markdown, load_review_verdicts)
 from .scan import scan
 
 
@@ -124,6 +125,19 @@ def main(argv: list[str] | None = None) -> int:
     p_cal.add_argument("--current-opponent-embedding", type=float,
                        default=None)
 
+    p_rank = sub.add_parser(
+        "review-rank",
+        help="đọc verdict đã điền, chấm chất lượng thứ tự hàng đợi "
+             "(P@k/R@k/AP từng tín hiệu + hiệu chuẩn điểm theo bin)")
+    p_rank.add_argument("review_file",
+                        help="review.csv hoặc review.json đã điền decision")
+    p_rank.add_argument("--ks", default="10,20,40,80,160",
+                        help="các ngân sách duyệt k, cách nhau dấu phẩy")
+    p_rank.add_argument("--bins", type=int, default=10,
+                        help="số bin hiệu chuẩn đều số lượng")
+    p_rank.add_argument("--format", choices=["md", "json"], default="md")
+    p_rank.add_argument("--output", help="ghi báo cáo ra file thay vì stdout")
+
     p_clean = sub.add_parser(
         "cleanup-plan",
         help="từ verdict đã điền, xuất kế hoạch giữ/loại/xem lại "
@@ -218,6 +232,51 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(cleanup_to_markdown(plan))
         return 0
+
+    if args.command == "review-rank":
+        try:
+            items = load_review_verdicts(args.review_file)
+            ks = [int(t) for t in args.ks.split(",") if t.strip()]
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        if not ks or args.bins < 1:
+            parser.error("--ks phải là danh sách số nguyên dương, "
+                         "--bins >= 1")
+        rows = []
+        for item in items:
+            row = {"label": (True if item["decision"] == "duplicate"
+                             else False
+                             if item["decision"] == "not_duplicate"
+                             else None)}
+            try:
+                row["queue_rank"] = float(item["rank"])
+            except (TypeError, ValueError):
+                row["queue_rank"] = None
+            for signal in SIGNALS:
+                row[signal] = item.get(signal)
+            rows.append(row)
+        score_keys = (["queue_rank"] if any(
+            r["queue_rank"] is not None for r in rows) else []) + [
+            s for s in SIGNALS if any(r[s] is not None for r in rows)]
+        if not score_keys:
+            parser.error("file verdict không có cột điểm/rank nào để chấm")
+        try:
+            result = evaluate_rankings(rows, label_key="label",
+                                       score_keys=score_keys, ks=ks,
+                                       n_bins=args.bins)
+        except ValueError as exc:
+            parser.error(str(exc))
+        text = (json.dumps(result, ensure_ascii=False, indent=2)
+                if args.format == "json"
+                else ranking_to_markdown(result))
+        if args.output:
+            with open(args.output, "w", encoding="utf-8") as fh:
+                fh.write(text + ("" if text.endswith("\n") else "\n"))
+            print(f"Đã ghi chấm thứ tự: {args.output} "
+                  f"({result['labelled']}/{result['total']} cặp đã nhãn)")
+        else:
+            print(text, end="" if text.endswith("\n") else "\n")
+        return 0 if result["labelled"] else 1
 
     if args.command == "review-calibrate":
         try:

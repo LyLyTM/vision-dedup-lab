@@ -428,3 +428,27 @@ Nhận xét: ba embedding trả lời ba câu hỏi khác nhau. Luma mù màu ho
 - **Khoảng cách Hamming cũng hiệu chuẩn được**: AUC 0,998, Youden ≤4 (P 1,000 R 0,975 trên kiểm toán toàn bộ) — chặt hơn ngưỡng quét ≤8 vì ứng viên đã qua tiền điều kiện segment; đừng áp ngược cut-off này làm ngưỡng quét mà không tính recall ứng viên ngoài hàng đợi.
 - **Nhãn nhiễu**: lật 5–10% nhãn kéo AUC và precision đo được xuống mạnh nhưng Youden không đổi (≤0,0955) — vị trí cut-off bền với lỗi duyệt ngẫu nhiên, điểm số tóm tắt thì không. Lỗi hệ thống (người duyệt coi bản sửa màu là không trùng) sẽ dịch cut-off thật; đó là định nghĩa "trùng" của dataset, không phải nhiễu.
 - Giới hạn: người duyệt mô phỏng = ground truth tổng hợp; nhãn thật có vùng xám (unsure) và thiên lệch theo loại biến đổi chưa đo. Bước tiếp: hàng đợi vùng bẩn CIFAR-10 segment ≤8 chưa kiểm chứng (701 cặp, cùng nhãn 0,455) để đo hiệu chuẩn trên nhãn proxy thật.
+
+## 16. Hàng đợi vùng bẩn CIFAR-10: recall@k + hiệu chuẩn (v0.20)
+
+(v0.17–v0.19 ghi ở README.) `benchmarks/bench_dirty_queue_cifar10.py` (~439 giây): tập con chính xác 1.000×10.000 như v0.9, ứng viên segment ≤8 chưa kiểm chứng — tái lập 701 cặp, 319 cùng nhãn (0,455). Mỗi cặp chấm segment/second-best/global distance, window support, nMAD16, embedding luma + opponent coeffs=4/size=16 của cặp cửa sổ thắng; thứ tự chấm bằng P@k/R@k (k=10..320), AP, ngân sách chạm recall 50/90% trên nhãn proxy cùng lớp; hiệu chuẩn theo bin mốc cố định + decile; hiệu chuẩn Youden opponent từ mẫu nhãn 40/80 theo top-risk/uncertainty/phân tầng decile/ngẫu nhiên.
+
+| Thứ tự | AP | P@40/R@40 | P@80/R@80 | P@160/R@160 | Ngân sách R50/R90 |
+|---|---|---|---|---|---|
+| embedding luma c4/s16 | 0,681 | 0,950/0,119 | 0,850/0,213 | 0,706/0,354 | 263/575 |
+| embedding opponent c4/s16 | 0,640 | 0,850/0,107 | 0,825/0,207 | 0,675/0,339 | 262/618 |
+| second-best window | 0,637 | 0,850/0,107 | 0,762/0,191 | 0,669/0,335 | 265/597 |
+| segment → opponent (risk) | 0,628 | 0,875/0,110 | 0,688/0,172 | 0,669/0,335 | 263/617 |
+| window support | 0,627 | 0,825/0,103 | 0,750/0,188 | 0,662/0,332 | 262/611 |
+| segment distance | 0,605 | 0,825/0,103 | 0,713/0,179 | 0,650/0,326 | 295/619 |
+| nMAD16 | 0,598 | 0,825/0,103 | 0,700/0,175 | 0,594/0,298 | 283/597 |
+| global distance | 0,589 | 0,825/0,103 | 0,738/0,185 | 0,625/0,314 | 312/618 |
+| uncertainty (segment giảm) | 0,538 | 0,800/0,100 | 0,600/0,150 | 0,575/0,288 | 336/660 |
+| ngẫu nhiên (200 trộn) | 0,459 | 0,448/— | — | — | — |
+
+Đọc kết quả:
+
+- **Luma thắng opponent trên nhãn proxy, ngược bài toán crop trồng**: cặp cùng lớp giống nhau ở cấu trúc sáng hơn màu; thứ hạng tín hiệu không chuyển giữa định nghĩa nhãn.
+- **Đuôi hàng đợi không xếp hạng được**: segment = 8 chứa 600/701 cặp cùng nhãn 0,422 (cầu thang 0/2: 1,000, 4: 0,750, 6: 0,569); opponent ≤0,075 sạch 22/22 cùng nhãn 1,000, decile đầu 0,859, decile sau phẳng 0,26–0,53 không đơn điệu; nMAD16 đơn điệu đều hơn (0,773 → 0,309) nhưng AP thấp hơn. Ngân sách R90 tốt nhất vẫn 575/701.
+- **Hiệu chuẩn từ mẫu duyệt lệch cả hai phía**: Youden opponent toàn hàng đợi ≤0,550 (proxy, không phải ngưỡng trùng); ngân sách 40: top-opponent ≤0,088 (nhãn 34/6), top-segment ≤0,242, uncertainty ≤0,231, phân tầng decile ≤0,806, ngẫu nhiên trung vị ≤0,539 khoảng 0,163–1,107; ngân sách 80 cùng hình dạng (0,231/0,408/0,263/0,812, ngẫu nhiên trung vị 0,539 khoảng 0,210–0,833). Mẫu chọn theo điểm đang hiệu chuẩn không đại diện cho cut-off; mẫu ngẫu nhiên đúng trung vị, phương sai lớn.
+- Giới hạn: nhãn proxy cùng lớp, một tập con một dataset; thứ tự theo nhãn trùng thật cần verdict người duyệt — CLI `review-rank` đo lại đúng các số này trên review.csv đã điền.
