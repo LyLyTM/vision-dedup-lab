@@ -12,7 +12,8 @@ from .cleanup import (build_cleanup_plan, cleanup_to_markdown,
                       export_cleanup_plan, percolation_cliff,
                       sweep_cleanup_plans_by_threshold)
 from .review import export_review_queue
-from .ranking import evaluate_rankings, ranking_to_markdown
+from .ranking import (evaluate_rankings, fit_fusion_weights,
+                      fusion_to_markdown, ranking_to_markdown)
 from .verdicts import (SIGNALS, calibrate_thresholds,
                        calibration_to_markdown, load_review_verdicts)
 from .scan import scan
@@ -137,6 +138,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="số bin hiệu chuẩn đều số lượng")
     p_rank.add_argument("--format", choices=["md", "json"], default="md")
     p_rank.add_argument("--output", help="ghi báo cáo ra file thay vì stdout")
+    p_rank.add_argument("--fuse", action="store_true",
+                        help="học trọng số gộp mọi tín hiệu thành một "
+                             "thứ tự duy nhất (rank-percentile, trọng "
+                             "số không âm) và chấm out-of-fold so với "
+                             "gộp đều/RRF/tín hiệu đơn tốt nhất; cần "
+                             "ít nhất 5 cặp mỗi lớp đủ tín hiệu")
+    p_rank.add_argument("--fuse-folds", type=int, default=5,
+                        help="số fold phân tầng cho --fuse (mặc định 5)")
 
     p_clean = sub.add_parser(
         "cleanup-plan",
@@ -264,11 +273,23 @@ def main(argv: list[str] | None = None) -> int:
             result = evaluate_rankings(rows, label_key="label",
                                        score_keys=score_keys, ks=ks,
                                        n_bins=args.bins)
+            if args.fuse:
+                # queue_rank is the order being audited, not a
+                # signal to learn from -- fusing it in would let
+                # the queue grade its own homework.
+                fuse_keys = [s for s in SIGNALS
+                             if any(r[s] is not None for r in rows)]
+                result["fusion"] = fit_fusion_weights(
+                    rows, label_key="label", score_keys=fuse_keys,
+                    ks=ks, folds=args.fuse_folds)
         except ValueError as exc:
             parser.error(str(exc))
-        text = (json.dumps(result, ensure_ascii=False, indent=2)
-                if args.format == "json"
-                else ranking_to_markdown(result))
+        if args.format == "json":
+            text = json.dumps(result, ensure_ascii=False, indent=2)
+        else:
+            text = ranking_to_markdown(result)
+            if "fusion" in result:
+                text += "\n" + fusion_to_markdown(result["fusion"])
         if args.output:
             with open(args.output, "w", encoding="utf-8") as fh:
                 fh.write(text + ("" if text.endswith("\n") else "\n"))

@@ -46,9 +46,10 @@ from vision_dedup.verify import (color_embedding, embedding_distance,  # noqa: E
                                  region_gradient_mad, window_support)
 from vision_dedup.ranking import (average_precision,  # noqa: E402
                                   budget_for_recall, calibration_bins,
-                                  evaluate_rankings,
+                                  evaluate_rankings, fit_fusion_weights,
+                                  fuse_scores, fusion_to_markdown,
                                   precision_recall_at_k,
-                                  ranking_to_markdown)
+                                  rank_percentiles, ranking_to_markdown)
 from vision_dedup.twostage import (SegmentMatch, region_mad,  # noqa: E402
                                    segment_index_search,
                                    segment_match_search, two_stage_search,
@@ -1993,6 +1994,100 @@ class TestRanking(unittest.TestCase):
         with self.assertRaises(ValueError):
             evaluate_rankings([{"label": True, "dist": "2"}],
                               label_key="label", score_keys=["dist"])
+
+    def test_rank_percentiles_ties_and_reverse(self):
+        self.assertEqual(rank_percentiles([10, 20, 20, 40]),
+                         [0.0, 0.5, 0.5, 1.0])
+        self.assertEqual(rank_percentiles([1, 9, 5], reverse=True),
+                         [1.0, 0.0, 0.5])
+        self.assertEqual(rank_percentiles([7]), [0.0])
+        with self.assertRaises(ValueError):
+            rank_percentiles(["1", 2])
+
+    def test_fuse_scores_weighted_rrf_and_missing(self):
+        items = [{"a": 0.0, "b": 10.0}, {"a": 1.0, "b": 0.0},
+                 {"a": None, "b": 5.0}]
+        weighted = fuse_scores(items, score_keys=["a", "b"],
+                               weights={"a": 3.0, "b": 1.0})
+        # a percentiles 0/1, b percentiles 1/0 -> (0*3+1)/4, (3+0)/4.
+        self.assertEqual(weighted, [0.25, 0.75, None])
+        rrf = fuse_scores(items[:2], score_keys=["a", "b"],
+                          method="rrf")
+        self.assertAlmostEqual(rrf[0], rrf[1])  # symmetric ranks
+        with self.assertRaises(ValueError):
+            fuse_scores(items, score_keys=["a", "b"],
+                        weights={"a": -1.0, "b": 2.0})
+        with self.assertRaises(ValueError):
+            fuse_scores(items, score_keys=["a"], method="magic")
+
+    def test_fit_fusion_weights_learns_and_scores_out_of_fold(self):
+        rng = random.Random(20261218)
+        items = []
+        for _ in range(300):
+            label = rng.random() < 0.4
+            items.append({
+                "label": label,
+                "good": rng.gauss(0.0 if label else 1.2, 1.0),
+                "noise": rng.gauss(0.0, 1.0),
+                "support": rng.gauss(4.0 if label else 2.0, 1.0),
+            })
+        items.append({"label": None, "good": 0.0, "noise": 0.0,
+                      "support": 9.0})
+        items.append({"label": True, "good": None, "noise": 0.0,
+                      "support": 9.0})
+        result = fit_fusion_weights(
+            items, label_key="label",
+            score_keys=["good", "noise", "support"],
+            reverse_keys=["support"], ks=[40])
+        self.assertEqual((result["n"], result["unlabelled"],
+                          result["excluded_missing"]), (300, 1, 1))
+        weights = result["weights"]
+        self.assertAlmostEqual(sum(weights.values()), 1.0, places=3)
+        # Informative signals earn weight; pure noise is shrunk
+        # toward (not past) the uniform prior.
+        self.assertGreater(weights["support"], weights["noise"])
+        self.assertGreater(weights["good"], weights["noise"])
+        self.assertLess(weights["noise"], 1 / 3)
+        oof = result["out_of_fold"]["average_precision"]
+        self.assertGreater(
+            oof, result["baselines"]["equal_weight"]
+            ["average_precision"])
+        self.assertGreater(oof, result["baselines"]["rrf"]
+                           ["average_precision"])
+        self.assertEqual(len(result["fold_weights"]), 5)
+        self.assertIn("out-of-fold", fusion_to_markdown(result))
+        # One-class queue cannot learn weights (v0.16's lesson).
+        with self.assertRaises(ValueError):
+            fit_fusion_weights(
+                [{"label": True, "a": i, "b": i} for i in range(20)],
+                label_key="label", score_keys=["a", "b"])
+
+    def test_cli_review_rank_fuse(self):
+        rng = random.Random(7)
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "review.csv")
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=[
+                    "rank", "a", "b", "decision", "distance",
+                    "opponent_embedding_distance"])
+                writer.writeheader()
+                for rank in range(1, 61):
+                    dup = rank % 2 == 0
+                    writer.writerow({
+                        "rank": rank, "a": f"train/{rank}.pgm",
+                        "b": f"test/{rank}.pgm",
+                        "decision": ("duplicate" if dup
+                                     else "not_duplicate"),
+                        "distance": (2 if dup else 8)
+                        + rng.choice([0, 2]),
+                        "opponent_embedding_distance":
+                            round(rng.gauss(0.05 if dup else 0.35,
+                                            0.05), 4)})
+            self.assertEqual(cli_main([
+                "review-rank", path, "--ks", "10,40", "--fuse",
+                "--format", "json"]), 0)
+            self.assertEqual(cli_main([
+                "review-rank", path, "--fuse"]), 0)
 
     def test_cli_review_rank(self):
         with tempfile.TemporaryDirectory() as root:

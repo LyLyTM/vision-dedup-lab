@@ -452,3 +452,22 @@ Nhận xét: ba embedding trả lời ba câu hỏi khác nhau. Luma mù màu ho
 - **Đuôi hàng đợi không xếp hạng được**: segment = 8 chứa 600/701 cặp cùng nhãn 0,422 (cầu thang 0/2: 1,000, 4: 0,750, 6: 0,569); opponent ≤0,075 sạch 22/22 cùng nhãn 1,000, decile đầu 0,859, decile sau phẳng 0,26–0,53 không đơn điệu; nMAD16 đơn điệu đều hơn (0,773 → 0,309) nhưng AP thấp hơn. Ngân sách R90 tốt nhất vẫn 575/701.
 - **Hiệu chuẩn từ mẫu duyệt lệch cả hai phía**: Youden opponent toàn hàng đợi ≤0,550 (proxy, không phải ngưỡng trùng); ngân sách 40: top-opponent ≤0,088 (nhãn 34/6), top-segment ≤0,242, uncertainty ≤0,231, phân tầng decile ≤0,806, ngẫu nhiên trung vị ≤0,539 khoảng 0,163–1,107; ngân sách 80 cùng hình dạng (0,231/0,408/0,263/0,812, ngẫu nhiên trung vị 0,539 khoảng 0,210–0,833). Mẫu chọn theo điểm đang hiệu chuẩn không đại diện cho cut-off; mẫu ngẫu nhiên đúng trung vị, phương sai lớn.
 - Giới hạn: nhãn proxy cùng lớp, một tập con một dataset; thứ tự theo nhãn trùng thật cần verdict người duyệt — CLI `review-rank` đo lại đúng các số này trên review.csv đã điền.
+
+## 17. Gộp tín hiệu xếp hạng hàng đợi vùng bẩn (v0.21)
+
+`benchmarks/bench_fusion_cifar10.py` (~553 giây): dựng lại đúng hàng đợi 701 cặp segment ≤8 của v0.20 (319 cùng nhãn proxy), gộp tín hiệu bằng trung bình có trọng số của rank-percentile (trọng số simplex, logistic loss + Adam, prior kéo về đều), chấm out-of-fold 5 fold phân tầng (trọng số + phân phối tham chiếu chỉ từ train fold) so Borda đều / reciprocal-rank fusion / tín hiệu đơn tốt nhất.
+
+| Bộ tín hiệu | Học OOF AP/P@40/P@80, R50/R90 | Học in-sample AP | Borda AP | RRF AP/P@40, R50/R90 |
+|---|---|---|---|---|
+| luma+opponent (w 0,597/0,403) | 0,681/1,000/0,825, 256/590 | 0,682 | 0,678 | 0,695/1,000, 243/590 |
+| luma+opponent+second-best (0,361/0,270/0,369) | 0,698/0,875/0,838, 247/575 | 0,701 | 0,699 | 0,716/0,975, 227/572 |
+| review.csv: segment/luma/opponent/nMAD (0,253/0,285/0,230/0,231) | 0,681/0,875/0,812, 256/573 | 0,684 | 0,682 | 0,700/0,875, 234/554 |
+| cả bảy (luma 0,181, opponent 0,154, nMAD 0,142, second-best 0,140, support 0,136, segment 0,132, global 0,115) | 0,695/0,875/0,800, 227/563 | 0,697 | 0,694 | 0,702/0,900, 216/559 |
+
+Đọc kết quả:
+
+- **Gộp thắng đơn, học không thắng không-học**: tín hiệu đơn tốt nhất AP 0,681 (luma, selection-biased); mọi cách gộp đều ≥0,678 và RRF thắng trọng số học OOF ở cả 4 bộ tín hiệu. Trọng số học gần đều và prior=0 (tản 0,024–0,278) OOF vẫn 0,694, prior 0,2/2,0 cũng 0,694 — bề mặt AP phẳng theo trọng số vì tín hiệu tương quan; RRF thắng nhờ nhấn hạng đầu phi tuyến đúng chỗ hàng đợi còn tín hiệu.
+- **Đầu sạch, đuôi nguyên**: luma+opponent P@40 1,000; RRF ba tín hiệu AP 0,716/P@40 0,975/R50 227; nhưng R90 vẫn 554–590/701 — khối hoà segment=8 (600 cặp, v0.20) không có thông tin để gộp.
+- **Đường cong học**: nhãn mẫu phân tầng 40/80/160/320, xếp phần còn lại (5 seed): học trung vị AP 0,693/0,692/0,689/0,694 so Borda 0,695/0,692/0,691/0,697 — không ngân sách nào học thắng đều trên proxy.
+- **Bền**: fold-weight luma 0,169–0,193 (global hẹp nhất 0,112–0,118); OOF AP 10 seed chia fold trung vị 0,694 khoảng 0,692–0,695; lật nhãn 5%/10% học lại, AP trên nhãn thật 0,698/0,698; in-sample chỉ hơn OOF 0,001–0,003.
+- Giới hạn: nhãn proxy cùng lớp — trọng số học trên verdict trùng thật có thể khác hẳn (opponent vượt trội ở bài toán crop trồng); CLI `review-rank --fuse` đo lại đúng các số này trên review.csv đã điền.

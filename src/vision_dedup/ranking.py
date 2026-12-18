@@ -1,4 +1,4 @@
-"""Review-queue ranking quality and score calibration (v0.20).
+"""Review-queue ranking quality, calibration, fusion (v0.20-v0.21).
 
 v0.15 ordered the manual-review queue (``risk`` vs ``uncertainty``)
 and v0.16 calibrated thresholds from the verdicts that came back,
@@ -279,6 +279,385 @@ def evaluate_rankings(items: Sequence[dict], *, label_key: str,
         "ks": ks,
         "signals": signals,
     }
+
+# ---- signal fusion: one learned ordering from many signals (v0.21) ----
+#
+# v0.20 compared orderings one signal at a time and found no single
+# signal dominates everywhere (luma wins the head, nMAD is more
+# monotone in the tail, segment distance is a 5-step staircase).
+# The obvious next step -- average the signals -- has two traps:
+# raw scales are incomparable (Hamming bits vs embedding distance
+# vs support counts), and weights fitted and scored on the same
+# labelled queue flatter themselves.  So fusion here works on
+# *rank percentiles* (0 = best in queue, 1 = worst, ties averaged),
+# weights live on the simplex (non-negative, sum 1: a signal can be
+# ignored, never inverted -- inversion would mean the signal's
+# stated direction was wrong, which is a finding to report, not a
+# weight to hide), and quality is reported out-of-fold: stratified
+# folds, weights and the percentile reference distribution fitted
+# on the training folds only, test pairs scored against that
+# reference.  Equal-weight (Borda) and reciprocal-rank fusion are
+# the no-learning baselines; the best single signal is reported
+# with its selection bias noted (it was picked on the same labels).
+
+
+def rank_percentiles(values: Sequence, *, reverse: bool = False
+                     ) -> List[float]:
+    """Rank percentile per value: 0 best, 1 worst, ties averaged.
+
+    Smaller is better unless ``reverse``.  A single value is 0.0
+    (it is trivially the best of its queue)."""
+    vals = [_number(v, f"values[{i}]") for i, v in enumerate(values)]
+    n = len(vals)
+    if n <= 1:
+        return [0.0] * n
+    order = sorted(range(n), key=lambda i: vals[i], reverse=reverse)
+    out = [0.0] * n
+    start = 0
+    while start < n:
+        end = start
+        while end + 1 < n and vals[order[end + 1]] == vals[order[start]]:
+            end += 1
+        pct = ((start + end) / 2.0) / (n - 1)
+        for pos in range(start, end + 1):
+            out[order[pos]] = pct
+        start = end + 1
+    return out
+
+
+def _percentile_against(value: float, reference_sorted: List[float],
+                        reverse: bool) -> float:
+    """Percentile of ``value`` against a reference distribution.
+
+    Fraction of reference values strictly better, plus half the
+    ties -- the same convention as ``rank_percentiles`` but for a
+    pair that was not in the reference queue (out-of-fold scoring
+    must not let a test pair rank itself)."""
+    import bisect
+    lo = bisect.bisect_left(reference_sorted, value)
+    hi = bisect.bisect_right(reference_sorted, value)
+    better = (len(reference_sorted) - hi) if reverse else lo
+    return (better + 0.5 * (hi - lo)) / len(reference_sorted)
+
+
+def _fusion_rows(items, label_key, score_keys, reverse_keys):
+    """Labelled, fully-scored rows + counts of what was excluded."""
+    rows, unlabelled, missing = [], 0, 0
+    for item in items:
+        label = item.get(label_key)
+        if label is None:
+            unlabelled += 1
+            continue
+        label = _check_labels([label])[0]
+        scores = []
+        for key in score_keys:
+            value = item.get(key)
+            if value is None:
+                scores = None
+                break
+            scores.append(_number(value, f"{key} của một cặp"))
+        if scores is None:
+            missing += 1
+        else:
+            rows.append((label, scores))
+    return rows, unlabelled, missing
+
+
+def fuse_scores(items: Sequence[dict], *, score_keys: Sequence[str],
+                weights: Optional[dict] = None,
+                reverse_keys: Sequence[str] = (),
+                method: str = "weighted") -> List[Optional[float]]:
+    """One fused score per item (smaller = review first).
+
+    ``method="weighted"``: weighted mean of rank percentiles
+    (``weights`` per signal, default equal; need not sum to 1).
+    ``method="rrf"``: reciprocal-rank fusion, ``-sum w/(60+rank)``
+    with average ranks for ties.  Items missing any signal score
+    ``None`` -- counted by the caller, never silently imputed."""
+    if method not in ("weighted", "rrf"):
+        raise ValueError(f"method phải là weighted/rrf, nhận {method!r}")
+    keys = list(score_keys)
+    if not keys:
+        raise ValueError("score_keys rỗng")
+    w = []
+    for key in keys:
+        value = 1.0 if weights is None else weights.get(key, 0.0)
+        value = _number(value, f"weights[{key!r}]")
+        if value < 0:
+            raise ValueError("trọng số gộp không được âm "
+                             "(tín hiệu ngược chiều là phát hiện, "
+                             "không phải trọng số)")
+        w.append(value)
+    if sum(w) <= 0:
+        raise ValueError("tổng trọng số gộp phải dương")
+    reverse = set(reverse_keys)
+    columns = []
+    for key in keys:
+        present = [(i, item.get(key)) for i, item in enumerate(items)
+                   if item.get(key) is not None]
+        pct = rank_percentiles(
+            [v for _, v in present], reverse=key in reverse)
+        column = [None] * len(items)
+        for (i, _), p in zip(present, pct):
+            column[i] = p
+        columns.append(column)
+    present_counts = [sum(1 for v in col if v is not None)
+                      for col in columns]
+    out: List[Optional[float]] = []
+    for i in range(len(items)):
+        if any(col[i] is None for col in columns):
+            out.append(None)
+        elif method == "weighted":
+            out.append(sum(wj * col[i]
+                           for wj, col in zip(w, columns)) / sum(w))
+        else:
+            # percentile p over n present ~ rank p*(n-1)+1
+            total = 0.0
+            for wj, col, n_present in zip(w, columns, present_counts):
+                rank = col[i] * max(n_present - 1, 0) + 1.0
+                total += wj / (60.0 + rank)
+            out.append(-total)
+    return out
+
+
+def _fit_weights(features, labels, *, iterations, prior):
+    """Simplex weights by pointwise logistic loss + Adam.
+
+    Model: P(duplicate) = sigmoid(scale * (bias - w . percentile)).
+    ``w = softmax(theta)`` keeps weights non-negative and summing
+    to 1; ``prior`` is an L2 pull of theta toward 0 (uniform
+    weights), so a signal must earn its deviation from Borda.
+    Deterministic: zero init, full-batch gradients."""
+    m = len(features[0])
+    theta = [0.0] * m
+    bias = 0.5
+    log_scale = math.log(6.0)
+    params = theta + [bias, log_scale]
+    mt = [0.0] * len(params)
+    vt = [0.0] * len(params)
+    n = len(labels)
+    for step in range(1, iterations + 1):
+        theta, bias, log_scale = params[:-2], params[-2], params[-1]
+        peak = max(theta)
+        exps = [math.exp(t - peak) for t in theta]
+        total = sum(exps)
+        w = [e / total for e in exps]
+        scale = math.exp(log_scale)
+        grad_w = [0.0] * m
+        grad_bias = 0.0
+        grad_log_scale = 0.0
+        for feats, label in zip(features, labels):
+            fused = sum(wj * fj for wj, fj in zip(w, feats))
+            z = scale * (bias - fused)
+            # sigmoid, overflow-safe
+            prob = (1.0 / (1.0 + math.exp(-z)) if z >= 0
+                    else math.exp(z) / (1.0 + math.exp(z)))
+            err = (prob - (1.0 if label else 0.0)) / n
+            grad_bias += err * scale
+            grad_log_scale += err * z
+            coeff = -err * scale
+            for j in range(m):
+                grad_w[j] += coeff * feats[j]
+        mean_g = sum(wj * gj for wj, gj in zip(w, grad_w))
+        grads = [wj * (gj - mean_g) + prior * tj
+                 for wj, gj, tj in zip(w, grad_w, theta)]
+        grads += [grad_bias, grad_log_scale]
+        for j in range(len(params)):
+            mt[j] = 0.9 * mt[j] + 0.1 * grads[j]
+            vt[j] = 0.999 * vt[j] + 0.001 * grads[j] ** 2
+            m_hat = mt[j] / (1.0 - 0.9 ** step)
+            v_hat = vt[j] / (1.0 - 0.999 ** step)
+            params[j] -= 0.05 * m_hat / (math.sqrt(v_hat) + 1e-8)
+    theta = params[:-2]
+    peak = max(theta)
+    exps = [math.exp(t - peak) for t in theta]
+    total = sum(exps)
+    return [e / total for e in exps]
+
+
+def _ordering_metrics(scores, labels, ks):
+    order = sorted(range(len(labels)), key=lambda i: scores[i])
+    ordered = [labels[i] for i in order]
+    return {
+        "average_precision": average_precision(ordered),
+        "at_k": precision_recall_at_k(ordered, ks),
+        "budget_for_recall": budget_for_recall(ordered),
+    }
+
+
+def fit_fusion_weights(items: Sequence[dict], *, label_key: str,
+                       score_keys: Sequence[str],
+                       reverse_keys: Sequence[str] = (),
+                       ks: Sequence[int] = DEFAULT_KS,
+                       folds: int = 5, iterations: int = 800,
+                       prior: float = 0.02, seed: int = 20261218
+                       ) -> dict:
+    """Learn fusion weights, scored honestly out-of-fold.
+
+    Only labelled items with every signal present take part
+    (excluded counts are reported).  Folds are stratified and
+    seeded; each fold's weights and percentile reference come
+    from its training part only.  The returned ``weights`` are
+    refitted on all rows for actual use; ``out_of_fold`` is the
+    quality estimate to quote, ``in_sample`` shows the flattery
+    gap.  Baselines (equal-weight Borda, RRF, best single) are
+    scored on the full queue -- they fit nothing, except best
+    single's selection, which is flagged."""
+    import random
+    keys = list(score_keys)
+    if len(keys) < 2:
+        raise ValueError("gộp tín hiệu cần ít nhất 2 tín hiệu")
+    if len(set(keys)) != len(keys):
+        raise ValueError("score_keys trùng lặp")
+    if not isinstance(folds, int) or isinstance(folds, bool) \
+            or folds < 2:
+        raise ValueError("folds phải là số nguyên >= 2")
+    if iterations < 1 or prior < 0:
+        raise ValueError("iterations >= 1 và prior >= 0")
+    ks = _check_ks(ks)
+    reverse = set(reverse_keys)
+    rows, unlabelled, missing = _fusion_rows(
+        items, label_key, keys, reverse)
+    labels = [r[0] for r in rows]
+    positives = sum(labels)
+    if positives < folds or len(labels) - positives < folds:
+        raise ValueError(
+            f"cần ít nhất {folds} cặp mỗi lớp để chia {folds} fold "
+            f"(có {positives} dương / {len(labels) - positives} âm) "
+            "-- hàng đợi nhãn một lớp không học trọng số được")
+    raw = [r[1] for r in rows]
+
+    def features_for(indices, reference=None):
+        """Rank-percentile features; reference=None ranks within
+        ``indices`` themselves, else against the reference rows."""
+        cols = []
+        for j, key in enumerate(keys):
+            if reference is None:
+                cols.append(rank_percentiles(
+                    [raw[i][j] for i in indices],
+                    reverse=key in reverse))
+            else:
+                ref = sorted(raw[i][j] for i in reference)
+                cols.append([_percentile_against(
+                    raw[i][j], ref, key in reverse) for i in indices])
+        return [[cols[j][t] for j in range(len(keys))]
+                for t in range(len(indices))]
+
+    rng = random.Random(seed)
+    fold_of = [0] * len(rows)
+    for cls in (True, False):
+        idx = [i for i, lab in enumerate(labels) if lab is cls]
+        rng.shuffle(idx)
+        for t, i in enumerate(idx):
+            fold_of[i] = t % folds
+    oof_scores = [None] * len(rows)
+    fold_weights = []
+    for fold in range(folds):
+        train = [i for i in range(len(rows)) if fold_of[i] != fold]
+        test = [i for i in range(len(rows)) if fold_of[i] == fold]
+        w = _fit_weights(features_for(train),
+                         [labels[i] for i in train],
+                         iterations=iterations, prior=prior)
+        fold_weights.append({k: round(wj, 4)
+                             for k, wj in zip(keys, w)})
+        for i, feats in zip(test, features_for(test, reference=train)):
+            oof_scores[i] = sum(wj * fj for wj, fj in zip(w, feats))
+    all_idx = list(range(len(rows)))
+    weights = _fit_weights(features_for(all_idx), labels,
+                           iterations=iterations, prior=prior)
+    in_scores = [sum(wj * fj for wj, fj in zip(weights, feats))
+                 for feats in features_for(all_idx)]
+
+    def baseline(method, w=None):
+        scores = fuse_scores(
+            [{k: raw[i][j] for j, k in enumerate(keys)}
+             for i in all_idx],
+            score_keys=keys, weights=w, reverse_keys=reverse,
+            method=method)
+        return _ordering_metrics(scores, labels, ks)
+
+    singles = {}
+    for j, key in enumerate(keys):
+        order = sorted(all_idx, key=lambda i: raw[i][j],
+                       reverse=key in reverse)
+        singles[key] = average_precision([labels[i] for i in order])
+    best_key = max(keys, key=lambda k: singles[k])
+    return {
+        "n": len(rows), "unlabelled": unlabelled,
+        "excluded_missing": missing, "positives": positives,
+        "prevalence": round(positives / len(rows), 4),
+        "score_keys": keys, "reverse_keys": sorted(reverse),
+        "folds": folds, "ks": ks,
+        "weights": {k: round(wj, 4) for k, wj in zip(keys, weights)},
+        "fold_weights": fold_weights,
+        "out_of_fold": _ordering_metrics(oof_scores, labels, ks),
+        "in_sample": _ordering_metrics(in_scores, labels, ks),
+        "baselines": {
+            "equal_weight": baseline("weighted"),
+            "rrf": baseline("rrf"),
+            "best_single": {"key": best_key,
+                            "average_precision": singles[best_key],
+                            "selection_bias": True},
+            "single_average_precision": singles,
+        },
+    }
+
+
+def fusion_to_markdown(result: dict) -> str:
+    """Human-readable fusion report (Vietnamese, like the CLI)."""
+    ks = result["ks"]
+
+    def row(name, metrics):
+        cells = []
+        for entry in metrics["at_k"]:
+            p = ("—" if entry["precision"] is None
+                 else f"{entry['precision']:.3f}")
+            r = ("—" if entry["recall"] is None
+                 else f"{entry['recall']:.3f}")
+            cells.append(f"{p}/{r}")
+        budget = metrics["budget_for_recall"]
+        ap = metrics["average_precision"]
+        return (f"| {name} | {'—' if ap is None else f'{ap:.3f}'} | "
+                + " | ".join(cells)
+                + f" | {budget['0.50']}/{budget['0.90']} |")
+
+    lines = [
+        "## Gộp tín hiệu xếp hạng (trọng số học từ nhãn)",
+        "",
+        f"{result['n']} cặp đủ nhãn + đủ tín hiệu "
+        f"({result['positives']} trùng, tỉ lệ nền "
+        f"{result['prevalence']}; loại {result['unlabelled']} chưa "
+        f"nhãn, {result['excluded_missing']} thiếu tín hiệu). "
+        "Điểm gộp = trung bình có trọng số của rank-percentile "
+        "từng tín hiệu (0 tốt nhất); trọng số không âm, tổng 1. "
+        f"Chất lượng trích dẫn là out-of-fold ({result['folds']} "
+        "fold phân tầng, trọng số + phân phối tham chiếu chỉ học "
+        "trên phần train của fold); in-sample chỉ để thấy khoảng "
+        "tự khen. Best-single được chọn trên chính nhãn này nên "
+        "lạc quan do chọn lựa.",
+        "",
+        "Trọng số học được: " + ", ".join(
+            f"`{k}` {v:.3f}" for k, v in result["weights"].items())
+        + ".",
+        "",
+        "| thứ tự | AP | " + " | ".join(f"P@{k}/R@{k}" for k in ks)
+        + " | ngân sách R50/R90 |",
+        "|---|---:|" + "---:|" * len(ks) + "---:|",
+        row("gộp học trọng số (out-of-fold)", result["out_of_fold"]),
+        row("gộp học trọng số (in-sample)", result["in_sample"]),
+        row("gộp đều trọng số (Borda)",
+            result["baselines"]["equal_weight"]),
+        row("reciprocal-rank fusion", result["baselines"]["rrf"]),
+    ]
+    best = result["baselines"]["best_single"]
+    lines.append(
+        f"\nTín hiệu đơn tốt nhất: `{best['key']}` AP "
+        f"{best['average_precision']:.3f} (chọn trên cùng nhãn -- "
+        "lạc quan do chọn lựa). AP từng tín hiệu: " + ", ".join(
+            f"`{k}` {v:.3f}" for k, v in
+            result["baselines"]["single_average_precision"].items())
+        + ".")
+    return "\n".join(lines) + "\n"
 
 
 def ranking_to_markdown(result: dict) -> str:
