@@ -595,3 +595,23 @@ Hàng đợi bẩn: AUC cùng nhãn opponent 0,634, luma 0,695, CLIP 0,891, DINO
 Xuyên split: NN cùng nhãn pHash 0,206 (trung vị NN 16 bit), CLIP 0,866 (0,077), DINO 0,950 (0,330; NN cùng nhãn 0,324 so khác nhãn 0,450). Quét ngưỡng DINO: ≤0,10: 19 cặp/chạm 1,20%/cùng nhãn 1,000; ≤0,20: 132/6,20%/1,000; ≤0,25: 779/15,30%/1,000; ≤0,30: 3.168/35,20%/0,999; ≤0,40: 22.399/76,60%/0,994; ≤0,50: 91.496/97,20%/0,975. CLIP: ≤0,05: 77/4,10%/0,974; ≤0,08: 5.644/55,90%/0,921; ≤0,10: 31.934/84,30%/0,852. pHash tập con: r≤8: 7 cặp/0,70%/0,857; r≤12: 138/10,90%/0,420. Bất đồng ở ngưỡng planted recall 0,95 (CLIP ≤0,196, DINO ≤0,436): neural-gần & pHash>12: CLIP 1.368.457 cặp/0,413, DINO 38.876/0,990; pHash≤8 & neural-xa: 2–3 cặp; cả hai gần: 4–5 cặp/1,000.
 
 Đọc kết quả: neural là tầng kiểm chứng/xếp hạng vượt trội và gỡ điểm mù sửa màu, nhưng cặp neural-gần chủ yếu là cùng lớp khác ảnh nên proxy cùng nhãn/implied (mục 23) mất nghĩa khi áp lên chúng — implied ~1,0 ở DINO ≤0,25 là artefact của giả định va chạm sàn ngẫu nhiên, không phải tỉ lệ trùng. Giới hạn: int8, CIFAR 32×32 phóng 224, một tập con; verdict tay mới phân biệt được trùng ngữ nghĩa thật với cùng lớp.
+
+## 25. Nối verifier neural vào hàng đợi duyệt (v0.32)
+
+`benchmarks/bench_neural_queue.py`: dựng lại hàng đợi bẩn segment ≤8 (701 cặp, 319 cùng nhãn) trên tập con 1.000×10.000, embedding CLIP/DINO từ cache v0.31; phần segment ~471 giây, cặp được cache (`neural_queue_pairs.json` trong `--cache-dir`) nên chạy lại phần đo thứ tự chỉ ~16 giây.
+
+| thứ tự | AP | P@40 | R90@ |
+|---|---|---|---|
+| distance / pHash | 0,605 / 0,589 | 0,825 | 619 / 618 |
+| opponent / luma | 0,645 / 0,690 | 0,900 / 0,950 | 625 / 569 |
+| CLIP / DINO đơn | 0,879 / **0,935** | 1,000 | 418 / 399 |
+| RRF cổ điển (dist+luma+opp) | 0,696 | 0,975 | 582 |
+| RRF cổ điển + DINO w=1/2/3/5/10 | 0,806/0,861/0,887/0,911/0,927 | 1,000 | 486/465/441/423/437 |
+| rank-percentile + DINO w=1/2/3/5/10 | 0,825/0,882/0,905/0,922/0,932 | 1,000 | 491/460/438/433/425 |
+| RRF CLIP+DINO | 0,934 | 1,000 | **362** |
+| RRF DINO+luma / DINO w=3+luma+opp | 0,863 / 0,900 | 1,000 | 445 / 431 |
+| cascade gate DINO ≤0,05/0,10/0,15/0,25 | 0,935 (cả bốn) | 1,000 | 399 |
+
+Thiếu embedding DINO ngẫu nhiên (20 lần rút, seed 20261218, AP trung bình): thiếu 10/30/50% — neural thiếu-xếp-cuối 0,887/0,801/0,707; hybrid có-embedding-theo-neural + thiếu-theo-RRF-cổ-điển 0,887/0,803/0,715; RRF w=3 chỉ cặp đủ 0,846/0,774/0,692; bỏ neural (RRF cổ điển) 0,696.
+
+Đọc kết quả: fusion với tín hiệu cổ điển yếu hơn hẳn chỉ loãng neural, trọng số càng lớn càng tiệm cận DINO đơn nên mặc định RRF trọng số neural 5 và khuyến nghị `order="neural"` khi có embedding; hai encoder ngang tầm (CLIP+DINO) fusion ngang AP nhưng ngân sách recall tốt hơn; gate cascade không đổi AP vì đầu hàng đợi neural đã toàn cùng nhãn; thiếu embedding suy giảm êm, hybrid thiếu-xếp-cuối-theo-RRF tốt nhất nên được nối làm `order="neural"`. Giới hạn: proxy cùng nhãn, một tập con, int8.

@@ -96,14 +96,29 @@ def main(argv: list[str] | None = None) -> int:
                              "index.html (crop cửa sổ thắng cạnh nhau) "
                              "+ review.csv (cột decision/notes) + "
                              "review.json + crops/*.bmp")
+    p_scan.add_argument("--neural-embeddings", metavar="FILE",
+                        help="file JSON embedding CLIP/DINO (từ lệnh "
+                             "embed; khóa phải khớp đường dẫn tương "
+                             "đối trong dataset) — đo neural_distance "
+                             "cho mọi cặp ứng viên, cặp thiếu "
+                             "embedding được giữ và đếm riêng")
+    p_scan.add_argument("--verify-neural", type=float, default=None,
+                        metavar="MAX",
+                        help="loại cặp ứng viên có neural_distance > "
+                             "MAX (cần --neural-embeddings; ngưỡng "
+                             "theo model/dataset, hiệu chuẩn bằng "
+                             "verdict duyệt tay)")
     p_scan.add_argument("--review-order",
-                        choices=["rrf", "risk", "uncertainty"],
+                        choices=["rrf", "risk", "uncertainty", "neural"],
                         default="rrf",
                         help="rrf = gộp hạng mọi tín hiệu kiểm chứng "
                              "(mặc định v0.22, thắng tín hiệu đơn và "
-                             "trọng số học ở v0.21); risk = rò rỉ chắc "
-                             "chắn trước; uncertainty = cặp sát ngưỡng "
-                             "(khó quyết nhất) trước")
+                             "trọng số học ở v0.21; neural_distance "
+                             "vào gộp với trọng số 5 ở v0.32); risk = "
+                             "rò rỉ chắc chắn trước; uncertainty = cặp "
+                             "sát ngưỡng (khó quyết nhất) trước; "
+                             "neural = neural_distance tăng dần trong "
+                             "nhóm cứng, thiếu embedding xếp cuối nhóm")
     p_scan.add_argument("--review-include-rejected", action="store_true",
                         help="đưa cả cặp bị kiểm chứng loại vào hàng "
                              "đợi (kiểm toán âm tính giả của bộ lọc)")
@@ -188,6 +203,7 @@ def main(argv: list[str] | None = None) -> int:
                        default=None)
     p_cal.add_argument("--current-opponent-embedding", type=float,
                        default=None)
+    p_cal.add_argument("--current-neural", type=float, default=None)
 
     p_rank = sub.add_parser(
         "review-rank",
@@ -426,7 +442,8 @@ def main(argv: list[str] | None = None) -> int:
                    "color_embedding_distance":
                        args.current_color_embedding,
                    "opponent_embedding_distance":
-                       args.current_opponent_embedding}
+                       args.current_opponent_embedding,
+                   "neural_distance": args.current_neural}
         result = calibrate_thresholds(items, current=current)
         weighted = {}
         if any(item.get("sampling_weight") is not None
@@ -573,6 +590,18 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--verify-size phải nằm trong coeffs..64")
     if args.review_limit is not None and args.review_limit < 1:
         parser.error("--review-limit phải >= 1")
+    if args.verify_neural is not None and not args.neural_embeddings:
+        parser.error("--verify-neural cần --neural-embeddings")
+    if (args.verify_neural is not None
+            and not 0.0 <= args.verify_neural <= 2.0):
+        parser.error("--verify-neural phải nằm trong 0..2")
+    neural_model, neural_embeddings = None, None
+    if args.neural_embeddings:
+        try:
+            neural_model, neural_embeddings = load_embeddings(
+                args.neural_embeddings)
+        except (OSError, ValueError) as exc:
+            parser.error(f"--neural-embeddings: {exc}")
     report = scan(args.root, method=args.method, threshold=threshold,
                   cache_path=args.cache,
                   verify_embedding_max=args.verify_embedding,
@@ -582,7 +611,18 @@ def main(argv: list[str] | None = None) -> int:
                   args.verify_opponent_embedding,
                   verify_coeffs=args.verify_coeffs,
                   verify_size=args.verify_size,
-                  segment_ladder_name=args.segment_ladder)
+                  segment_ladder_name=args.segment_ladder,
+                  neural_embeddings=neural_embeddings,
+                  neural_model=neural_model,
+                  verify_neural_max=args.verify_neural)
+    if neural_embeddings is not None:
+        print(f"Neural verifier: model {neural_model}, đo được "
+              f"{report.neural_pairs_measured} cặp, thiếu embedding "
+              f"{report.neural_pairs_missing} cặp"
+              + (" (khóa embedding phải khớp đường dẫn tương đối "
+                 "trong dataset)" if report.neural_pairs_missing
+                 and not report.neural_pairs_measured else ""),
+              file=sys.stderr)
     if args.review_dir:
         items = export_review_queue(
             report, args.review_dir,

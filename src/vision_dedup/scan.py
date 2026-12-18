@@ -17,6 +17,7 @@ from .index import MultiIndex, UnionFind
 from .hashes import (format_hash, hamming, hash_image,
                      hash_image_segments, load_grayscale, load_rgb,
                      segment_ladder)
+from .neural import cosine_distance
 from .twostage import region_mad
 from .verify import (region_opponent_embedding_distance,
                      region_color_embedding_distance,
@@ -60,6 +61,18 @@ class ScanReport:
     verify_coeffs: int = 8  # v0.13 DCT block size for embedding checks
     verify_size: int = 32  # v0.14 window resize size for embedding checks
     segment_ladder_name: str = "standard"  # v0.28 standard|extended
+    # v0.32 neural verifier: full-frame CLIP/DINO embeddings supplied
+    # by the caller (path -> vector, keys are scan-relative paths).
+    # Unlike the window checks above it needs no segment mode.
+    # Embeddings without a cut-off still measure neural_distance on
+    # every candidate pair (the review queue orders by it, v0.32);
+    # a pair missing either embedding is kept and recorded, never
+    # silently filtered by a measurement nobody took.
+    neural_embeddings: Optional[dict] = None
+    neural_model: Optional[str] = None
+    verify_neural_max: Optional[float] = None
+    neural_pairs_measured: int = 0
+    neural_pairs_missing: int = 0
     candidates_before_verify: int = 0
     rejected_pairs: List[Tuple[str, str, int]] = field(default_factory=list)
     verification: Dict[Tuple[str, str], dict] = field(default_factory=dict)
@@ -70,11 +83,17 @@ class ScanReport:
         return segment_ladder(self.segment_ladder_name)
 
     @property
-    def verification_enabled(self) -> bool:
+    def classical_verification_enabled(self) -> bool:
+        """Window-pair checks (segment mode only)."""
         return (self.verify_embedding_max is not None
                 or self.verify_nmad_max is not None
                 or self.verify_color_embedding_max is not None
                 or self.verify_opponent_embedding_max is not None)
+
+    @property
+    def verification_enabled(self) -> bool:
+        return (self.classical_verification_enabled
+                or self.neural_embeddings is not None)
 
     def _evidence_of(self, a: str, b: str) -> Optional[dict]:
         """Evidence trail for a pair (segment mode only, else None)."""
@@ -129,6 +148,10 @@ class ScanReport:
                     self.verify_opponent_embedding_max,
                 "coeffs": self.verify_coeffs,
                 "size": self.verify_size,
+                "neural_model": self.neural_model,
+                "neural_max": self.verify_neural_max,
+                "neural_pairs_measured": self.neural_pairs_measured,
+                "neural_pairs_missing": self.neural_pairs_missing,
                 "candidates_before_verify": self.candidates_before_verify,
                 "kept_pairs": len(self.pairs),
                 "rejected_pairs": [
@@ -177,6 +200,14 @@ class ScanReport:
                 f"{self.candidates_before_verify} ứng viên → "
                 f"{len(self.pairs)} cặp giữ lại, "
                 f"{len(self.rejected_pairs)} cặp bị loại")
+            if self.neural_embeddings is not None:
+                lines.append(
+                    f"- Embedding thần kinh / neural verifier: "
+                    f"model `{self.neural_model}`, ngưỡng ≤ "
+                    f"{self.verify_neural_max}, đo được "
+                    f"{self.neural_pairs_measured} cặp, thiếu embedding "
+                    f"{self.neural_pairs_missing} cặp (thiếu thì giữ "
+                    f"cặp, không lọc đoán)")
         lines += ["",
         ]
         if self.leakage:
@@ -328,13 +359,45 @@ def _verify_candidates(report: ScanReport,
                  "embedding_distance": None, "nmad16": None,
                  "color_embedding_distance": None,
                  "opponent_embedding_distance": None,
+                 "neural_distance": None,
                  "kept": True}
+        ok = True
+        # v0.32 neural verifier: full-frame cosine distance from
+        # caller-supplied embeddings.  Missing on either side means
+        # unmeasured -- the pair is kept and counted, because a
+        # partial embedding file must not become a silent filter.
+        if report.neural_embeddings is not None:
+            vec_a = report.neural_embeddings.get(a)
+            vec_b = report.neural_embeddings.get(b)
+            if vec_a is None or vec_b is None:
+                report.neural_pairs_missing += 1
+            else:
+                neural = cosine_distance(vec_a, vec_b)
+                entry["neural_distance"] = round(neural, 6)
+                report.neural_pairs_measured += 1
+                if (report.verify_neural_max is not None
+                        and neural > report.verify_neural_max):
+                    ok = False
+        if not report.classical_verification_enabled:
+            entry["kept"] = ok
+            report.verification[(a, b)] = entry
+            if ok:
+                kept.append((a, b, dist))
+            else:
+                report.rejected_pairs.append((a, b, dist))
+            continue
         img_a, img_b = load(a), load(b)
         if isinstance(img_a, Exception) or isinstance(img_b, Exception):
             bad = img_a if isinstance(img_a, Exception) else img_b
             entry["error"] = f"không đọc lại được pixel: {bad}"
+            # Pixel failure keeps the pair unless the neural check
+            # already rejected it on a real measurement.
+            entry["kept"] = ok
             report.verification[(a, b)] = entry
-            kept.append((a, b, dist))
+            if ok:
+                kept.append((a, b, dist))
+            else:
+                report.rejected_pairs.append((a, b, dist))
             continue
         emb = region_embedding_distance(img_a, win_a, img_b, win_b,
                                         coeffs=report.verify_coeffs,
@@ -344,7 +407,6 @@ def _verify_candidates(report: ScanReport,
                           normalize=True, windows=report.windows)
         entry["embedding_distance"] = round(emb, 6)
         entry["nmad16"] = round(nmad, 4)
-        ok = True
         if (report.verify_embedding_max is not None
                 and emb > report.verify_embedding_max):
             ok = False
@@ -396,6 +458,9 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
          verify_coeffs: int = 8,
          verify_size: int = 32,
          segment_ladder_name: str = "standard",
+         neural_embeddings: Optional[dict] = None,
+         neural_model: Optional[str] = None,
+         verify_neural_max: Optional[float] = None,
          ) -> ScanReport:
     """Scan `root` for near-duplicates.
 
@@ -451,7 +516,19 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
     (opponent <= 0.075 kept 29 pairs at same-label 0.966), never
     as a bare review queue. The cache records the ladder and
     recomputes on a switch; evidence/window names follow the
-    ladder (grid windows named ``grid70@0.10,0.20``).
+    ladder (grid windows named ``grid70@0.10,0.20``). v0.32 adds the
+    neural verifier: ``neural_embeddings`` maps scan-relative paths
+    to CLIP/DINO vectors (see ``vision_dedup.neural``; keys must
+    match the relative paths in the report) and every candidate pair
+    gets a full-frame ``neural_distance`` in its verification entry,
+    in any method. ``verify_neural_max`` turns it into a filter;
+    without it the distance is measured for review-queue ordering
+    only. A pair missing either embedding is kept and counted in
+    ``neural_pairs_missing`` -- a partial embedding file must never
+    silently filter. Measured on CIFAR-10 (v0.31/v0.32): DINO
+    distance orders the dirty queue at AP 0.935 vs 0.716 for the
+    best classical fusion, but neural-close means same concept, not
+    same image, so the cut-off needs per-dataset verdicts.
     """
     if not isinstance(verify_coeffs, int) \
             or isinstance(verify_coeffs, bool) \
@@ -488,6 +565,16 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
                 and not 0.0 <= verify_opponent_embedding_max <= 2.0):
             raise ValueError(
                 "verify_opponent_embedding_max must be in [0, 2]")
+    if verify_neural_max is not None:
+        if neural_embeddings is None:
+            raise ValueError(
+                "verify_neural_max needs neural_embeddings "
+                "(a cut-off without vectors filters nothing)")
+        if not 0.0 <= verify_neural_max <= 2.0:
+            raise ValueError("verify_neural_max must be in [0, 2]")
+    if neural_embeddings is not None and not neural_embeddings:
+        raise ValueError(
+            "neural_embeddings rỗng / empty embedding mapping")
     report = ScanReport(root=root, method=method, threshold=threshold,
                         cache_path=cache_path,
                         verify_embedding_max=verify_embedding_max,
@@ -498,7 +585,10 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
                         verify_opponent_embedding_max,
                         verify_coeffs=verify_coeffs,
                         verify_size=verify_size,
-                        segment_ladder_name=segment_ladder_name)
+                        segment_ladder_name=segment_ladder_name,
+                        neural_embeddings=neural_embeddings,
+                        neural_model=neural_model,
+                        verify_neural_max=verify_neural_max)
     old_entries = _load_cache(cache_path, method, segment_ladder_name)
     new_entries: dict = {}
     tree = MultiIndex()

@@ -8,7 +8,8 @@ from .hashes import (EXTENDED_SEGMENT_WINDOWS, HASHERS, SEGMENT_LADDERS,
                      segment_hashes, segment_ladder)
 from .evidence import Evidence, WindowMatch, explain_images, explain_pair, window_name
 from .scan import ScanReport, scan
-from .review import build_review_queue, export_review_queue
+from .review import (NEURAL_RRF_WEIGHT, build_review_queue,
+                     export_review_queue)
 from .cleanup import (actions_by_split, build_cleanup_plan,
                     cleanup_to_markdown, export_cleanup_plan,
                     percolation_cliff, sweep_cleanup_plans,
@@ -57,14 +58,15 @@ from .verify import (VerificationFeatures, WindowSupport,
                      region_embedding, region_embedding_distance,
                      region_gradient_mad, window_support)
 
-__version__ = "0.31.0"
+__version__ = "0.32.0"
 __all__ = [
     "BKTree", "MultiIndex", "UnionFind", "HASHERS", "SEGMENT_WINDOWS",
     "EXTENDED_SEGMENT_WINDOWS", "SEGMENT_LADDERS", "segment_ladder",
     "edge_mid_windows", "grid_windows",
     "Evidence", "WindowMatch", "explain_images", "explain_pair",
     "window_name",
-    "ScanReport", "build_review_queue", "export_review_queue",
+    "ScanReport", "NEURAL_RRF_WEIGHT", "build_review_queue",
+    "export_review_queue",
     "actions_by_split", "build_cleanup_plan", "cleanup_to_markdown",
     "export_cleanup_plan", "percolation_cliff", "sweep_cleanup_plans",
     "sweep_cleanup_plans_by_threshold",

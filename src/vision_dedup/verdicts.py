@@ -33,7 +33,8 @@ import os
 from typing import Dict, List, Optional
 
 SIGNALS = ("distance", "embedding_distance", "nmad16",
-           "color_embedding_distance", "opponent_embedding_distance")
+           "color_embedding_distance", "opponent_embedding_distance",
+           "neural_distance")
 
 _ALIASES = {
     "duplicate": "duplicate", "dup": "duplicate", "yes": "duplicate",
@@ -266,7 +267,8 @@ _CLI_FLAG = {"distance": "--threshold",
              "nmad16": "--verify-nmad",
              "color_embedding_distance": "--verify-color-embedding",
              "opponent_embedding_distance":
-             "--verify-opponent-embedding"}
+             "--verify-opponent-embedding",
+             "neural_distance": "--verify-neural"}
 
 
 def calibration_to_markdown(result: dict) -> str:

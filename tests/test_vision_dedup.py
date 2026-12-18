@@ -3079,5 +3079,145 @@ class NeuralEmbeddingTest(unittest.TestCase):
             self.assertEqual(payload["pairs"][0]["a"], "a")
 
 
+class NeuralVerifierWiringTest(unittest.TestCase):
+    """v0.32: neural verifier wired into scan + review queue."""
+
+    def _dataset(self, root):
+        os.makedirs(os.path.join(root, "train"))
+        os.makedirs(os.path.join(root, "test"))
+        img = make_image(81)
+        write_pgm(img, os.path.join(root, "train", "a.pgm"))
+        write_pgm(brightness(img, 10),
+                  os.path.join(root, "test", "a_bright.pgm"))
+        other = make_image(82)
+        write_pgm(other, os.path.join(root, "train", "b.pgm"))
+        write_pgm(brightness(other, 10),
+                  os.path.join(root, "test", "b_bright.pgm"))
+        # a-pair neural-close, b-pair neural-far
+        return {
+            "train/a.pgm": [1.0, 0.0], "test/a_bright.pgm": [1.0, 0.01],
+            "train/b.pgm": [0.0, 1.0], "test/b_bright.pgm": [0.0, -1.0],
+        }
+
+    def test_scan_measures_and_filters_by_neural(self):
+        with tempfile.TemporaryDirectory() as root:
+            emb = self._dataset(root)
+            report = scan(root, method="phash", threshold=10,
+                          neural_embeddings=emb,
+                          neural_model="dinov2-small")
+            self.assertEqual(report.neural_pairs_missing, 0)
+            self.assertGreaterEqual(report.neural_pairs_measured, 2)
+            dists = sorted(
+                v["neural_distance"]
+                for v in report.verification.values()
+                if v["neural_distance"] is not None)
+            self.assertLess(dists[0], 0.01)
+            filtered = scan(root, method="phash", threshold=10,
+                            neural_embeddings=emb,
+                            neural_model="dinov2-small",
+                            verify_neural_max=0.5)
+            kept = {(a, b) for a, b, _ in filtered.pairs}
+            self.assertTrue(any("a.pgm" in a or "a.pgm" in b
+                                for a, b in kept))
+            self.assertFalse(any("b.pgm" in a and "b_bright" in b
+                                 or "b_bright" in a and "b.pgm" in b
+                                 for a, b in kept))
+            self.assertTrue(filtered.rejected_pairs)
+            payload = filtered.to_dict()["verification_filter"]
+            self.assertEqual(payload["neural_model"], "dinov2-small")
+            self.assertEqual(payload["neural_max"], 0.5)
+
+    def test_missing_embedding_keeps_pair_and_counts(self):
+        with tempfile.TemporaryDirectory() as root:
+            emb = self._dataset(root)
+            del emb["test/b_bright.pgm"]
+            report = scan(root, method="phash", threshold=10,
+                          neural_embeddings=emb, verify_neural_max=0.5)
+            self.assertGreaterEqual(report.neural_pairs_missing, 1)
+            kept = {(a, b) for a, b, _ in report.pairs}
+            self.assertTrue(any("b_bright" in a or "b_bright" in b
+                                for a, b in kept))
+            with self.assertRaises(ValueError):
+                scan(root, verify_neural_max=0.5)
+            with self.assertRaises(ValueError):
+                scan(root, neural_embeddings={})
+            with self.assertRaises(ValueError):
+                scan(root, neural_embeddings=emb, verify_neural_max=3.0)
+
+    def test_review_neural_order_and_weighted_rrf(self):
+        with tempfile.TemporaryDirectory() as root:
+            emb = self._dataset(root)
+            report = scan(root, method="segment", threshold=8,
+                          neural_embeddings=emb,
+                          neural_model="dinov2-small")
+            queue = build_review_queue(report, order="neural")
+            measured = [i["neural_distance"] for i in queue
+                        if i["neural_distance"] is not None]
+            self.assertEqual(measured, sorted(measured))
+            self.assertLess(queue[0]["neural_distance"], 0.01)
+            rrf = build_review_queue(report, order="rrf")
+            self.assertIn("neural_distance", rrf[0]["fusion_signals"])
+            no_neural = build_review_queue(report, order="rrf",
+                                           neural_weight=0)
+            self.assertNotIn("neural_distance",
+                             no_neural[0]["fusion_signals"])
+            # embeddings supplied at queue time also work
+            plain = scan(root, method="segment", threshold=8)
+            queue2 = build_review_queue(plain, order="neural",
+                                        neural_embeddings=emb)
+            self.assertLess(queue2[0]["neural_distance"], 0.01)
+            out = os.path.join(root, "review")
+            export_review_queue(report, out, order="neural")
+            with open(os.path.join(out, "review.csv"),
+                      encoding="utf-8", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertIn("neural_distance", rows[0])
+            self.assertNotEqual(rows[0]["neural_distance"], "")
+            with open(os.path.join(out, "review.json"),
+                      encoding="utf-8") as fh:
+                data = json.load(fh)
+            self.assertEqual(data["verify"]["neural_model"],
+                             "dinov2-small")
+            self.assertEqual(data["order"], "neural")
+
+    def test_cli_scan_neural_and_calibrate_signal(self):
+        with tempfile.TemporaryDirectory() as root:
+            emb = self._dataset(root)
+            emb_path = os.path.join(root, "emb.json")
+            save_embeddings(emb_path, emb, model="dinov2-small")
+            out = os.path.join(root, "review")
+            rc = cli_main(["scan", root, "--method", "segment",
+                           "--neural-embeddings", emb_path,
+                           "--verify-neural", "0.5",
+                           "--review-dir", out,
+                           "--review-order", "neural",
+                           "--review-include-rejected",
+                           "--output", os.path.join(root, "r.md")])
+            self.assertEqual(rc, 0)
+            with open(os.path.join(out, "review.csv"),
+                      encoding="utf-8", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            for row in rows:
+                row["decision"] = (
+                    "duplicate" if float(row["neural_distance"]) < 0.5
+                    else "not_duplicate")
+            filled = os.path.join(root, "filled.csv")
+            with open(filled, "w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+            cal = os.path.join(root, "cal.md")
+            rc = cli_main(["review-calibrate", filled,
+                           "--current-neural", "0.5",
+                           "--output", cal])
+            self.assertEqual(rc, 0)
+            with open(cal, encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertIn("neural_distance", text)
+            self.assertIn("--verify-neural", text)
+            with self.assertRaises(SystemExit):
+                cli_main(["scan", root, "--verify-neural", "0.5"])
+
+
 if __name__ == "__main__":
     unittest.main()

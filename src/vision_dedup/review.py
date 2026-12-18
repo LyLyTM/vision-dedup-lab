@@ -39,6 +39,16 @@ Three orderings, because they answer different questions:
   then rejected same-split; inside a group, smaller Hamming distance
   (then smaller embedding distance) first.  Work top-down to confirm
   the worst contamination first.
+* ``order="neural"`` (v0.32) — hard groups, then full-frame
+  CLIP/DINO cosine distance (measured by the scan or from
+  ``neural_embeddings`` here), pairs without an embedding last in
+  their group.  On the CIFAR-10 dirty queue DINO distance alone
+  orders at AP 0.935 (v0.31) -- but neural-close means same
+  concept, not same image, so this order surfaces semantic
+  near-duplicates for a human to judge, it does not verdict them.
+  In ``order="rrf"`` the neural distance joins the fusion at
+  ``neural_weight`` (default 3) when present on every pair: equal
+  weight measurably dilutes the strongest signal.
 * ``order="uncertainty"`` — borderline pairs first: distance close
   to the Hamming threshold and verification values close to their
   cut-offs are where the automatic verdict is least trustworthy, so
@@ -61,12 +71,21 @@ import struct
 from typing import List, Optional, Tuple
 
 from .hashes import crop_fraction, load_rgb, resize_bilinear
+from .neural import cosine_distance
 from .ranking import fuse_scores
 
 Rect = Tuple[float, float, float, float]
 FULL: Rect = (0.0, 0.0, 1.0, 1.0)
 
-_ORDERS = ("rrf", "risk", "uncertainty")
+_ORDERS = ("rrf", "risk", "uncertainty", "neural")
+
+# v0.32: weight of neural_distance inside the RRF fusion.  Equal
+# weight dilutes the strongest signal (DINO alone AP 0.935 on the
+# CIFAR-10 dirty queue, RRF classical+DINO w=1: 0.806, w=3: 0.887,
+# w=5: 0.911, w=10: 0.927 -- benchmarks/bench_neural_queue.py).
+# No weight beats ordering by neural distance alone; w=5 recovers
+# most of the gap while the classical signals still break ties.
+NEURAL_RRF_WEIGHT = 5.0
 
 # Verification distances that can join the RRF fusion (smaller =
 # more duplicate-like), in reporting order.
@@ -101,13 +120,30 @@ def _uncertainty(report, distance: int, verification: Optional[dict]) -> float:
 
 def build_review_queue(report, *, include_rejected: bool = False,
                        order: str = "rrf",
-                       limit: Optional[int] = None) -> List[dict]:
-    """Ordered review items for a scan report (no files written)."""
+                       limit: Optional[int] = None,
+                       neural_embeddings=None,
+                       neural_weight: float = NEURAL_RRF_WEIGHT,
+                       ) -> List[dict]:
+    """Ordered review items for a scan report (no files written).
+
+    ``neural_embeddings`` (path -> CLIP/DINO vector, v0.32) measures
+    ``neural_distance`` on every pair; when the scan already measured
+    it (``scan(neural_embeddings=...)``) that value is used and this
+    parameter may stay None.  ``order="neural"`` sorts inside the
+    hard kept/cross-split groups by neural distance, pairs without
+    an embedding last within their group (never interleaved by
+    guess).  In ``order="rrf"`` a neural distance present on every
+    pair joins the fusion at ``neural_weight`` -- equal weight
+    dilutes it (v0.31), so the default is weighted; set
+    ``neural_weight=0`` to keep it out of the fusion entirely.
+    """
     if order not in _ORDERS:
         raise ValueError(f"order must be one of {_ORDERS}, got {order!r}")
     if limit is not None and (not isinstance(limit, int)
                               or isinstance(limit, bool) or limit < 1):
         raise ValueError("limit must be a positive int or None")
+    if neural_weight < 0:
+        raise ValueError("neural_weight must be >= 0")
     split_of = {r.path: r.split for r in report.records}
     leakage = {(a, b) for a, b, _ in report.leakage}
     items = []
@@ -121,10 +157,19 @@ def build_review_queue(report, *, include_rejected: bool = False,
                      and split_of.get(a) != split_of.get(b))
             verification = report.verification.get((a, b))
             evidence = report._evidence_of(a, b)
+            neural_distance = (verification or {}).get(
+                "neural_distance")
+            if neural_distance is None and neural_embeddings:
+                vec_a = neural_embeddings.get(a)
+                vec_b = neural_embeddings.get(b)
+                if vec_a is not None and vec_b is not None:
+                    neural_distance = round(
+                        cosine_distance(vec_a, vec_b), 6)
             items.append({
                 "a": a, "b": b,
                 "split_a": split_of.get(a), "split_b": split_of.get(b),
                 "distance": distance,
+                "neural_distance": neural_distance,
                 "status": status,
                 "leakage": (a, b) in leakage,
                 "cross_split": cross,
@@ -149,14 +194,21 @@ def build_review_queue(report, *, include_rejected: bool = False,
         rows = []
         for item in items:
             v = item["verification"] or {}
-            row = {"distance": item["distance"]}
+            row = {"distance": item["distance"],
+                   "neural_distance": item["neural_distance"]}
             for keyname in _FUSION_VERIFICATION_KEYS:
                 row[keyname] = v.get(keyname)
             rows.append(row)
         keys = ["distance"] + [
             k for k in _FUSION_VERIFICATION_KEYS
             if items and all(r[k] is not None for r in rows)]
-        scores = fuse_scores(rows, score_keys=keys,
+        weights = {k: 1.0 for k in keys}
+        if (neural_weight > 0 and items
+                and all(r["neural_distance"] is not None
+                        for r in rows)):
+            keys.append("neural_distance")
+            weights["neural_distance"] = neural_weight
+        scores = fuse_scores(rows, score_keys=keys, weights=weights,
                              method="rrf") if items else []
         for item, score in zip(items, scores):
             item["fusion_score"] = round(score, 6)
@@ -175,6 +227,37 @@ def build_review_queue(report, *, include_rejected: bool = False,
                      else 2 if item["cross_split"] else 3)
             return (group, item["distance"], embedding_of(item),
                     item["a"], item["b"])
+    elif order == "neural":
+        # Pairs without an embedding go last in their group, ordered
+        # among themselves by classical RRF -- measured best under
+        # missing embeddings (50% missing: AP 0.715 vs 0.707 for
+        # distance tie-break, 0.696 for dropping neural entirely;
+        # benchmarks/bench_neural_queue.py).
+        rows = []
+        for item in items:
+            v = item["verification"] or {}
+            row = {"distance": item["distance"]}
+            for keyname in _FUSION_VERIFICATION_KEYS:
+                row[keyname] = v.get(keyname)
+            rows.append(row)
+        keys = ["distance"] + [
+            k for k in _FUSION_VERIFICATION_KEYS
+            if items and all(r[k] is not None for r in rows)]
+        fallback = fuse_scores(rows, score_keys=keys,
+                               method="rrf") if items else []
+        for item, score in zip(items, fallback):
+            item["_classical_rrf"] = score
+
+        def key(item):
+            group = (0 if item["status"] == "kept" and item["cross_split"]
+                     else 1 if item["status"] == "kept"
+                     else 2 if item["cross_split"] else 3)
+            neural = item["neural_distance"]
+            if neural is not None:
+                return (group, 0, neural, item["distance"],
+                        item["a"], item["b"])
+            return (group, 1, item["_classical_rrf"],
+                    item["distance"], item["a"], item["b"])
     else:
         def key(item):
             return (-item["uncertainty"],
@@ -182,6 +265,8 @@ def build_review_queue(report, *, include_rejected: bool = False,
                     0 if item["status"] == "kept" else 1,
                     item["a"], item["b"])
     items.sort(key=key)
+    for item in items:
+        item.pop("_classical_rrf", None)
     if limit is not None:
         items = items[:limit]
     for rank, item in enumerate(items, 1):
@@ -240,7 +325,11 @@ def export_review_queue(report, out_dir: str, *,
                         include_rejected: bool = False,
                         order: str = "rrf",
                         limit: Optional[int] = None,
-                        crop_box: int = 192) -> List[dict]:
+                        crop_box: int = 192,
+                        neural_embeddings=None,
+                        neural_model: Optional[str] = None,
+                        neural_weight: float = NEURAL_RRF_WEIGHT,
+                        ) -> List[dict]:
     """Write index.html + review.csv + review.json + crops/ to out_dir.
 
     Returns the queue items (with ``crop_a``/``crop_b`` relative paths
@@ -251,7 +340,9 @@ def export_review_queue(report, out_dir: str, *,
             or crop_box < 8:
         raise ValueError("crop_box must be an int >= 8")
     items = build_review_queue(report, include_rejected=include_rejected,
-                               order=order, limit=limit)
+                               order=order, limit=limit,
+                               neural_embeddings=neural_embeddings,
+                               neural_weight=neural_weight)
     crops_dir = os.path.join(out_dir, "crops")
     os.makedirs(crops_dir, exist_ok=True)
     for item in items:
@@ -282,7 +373,12 @@ def export_review_queue(report, out_dir: str, *,
                        "opponent_embedding_max":
                            report.verify_opponent_embedding_max,
                        "coeffs": report.verify_coeffs,
-                       "size": report.verify_size},
+                       "size": report.verify_size,
+                       "neural_model": neural_model or getattr(
+                           report, "neural_model", None),
+                       "neural_max": getattr(
+                           report, "verify_neural_max", None),
+                       "neural_weight": neural_weight},
                    "order": order,
                    "include_rejected": include_rejected,
                    "items": items}, fh, ensure_ascii=False, indent=2)
@@ -292,7 +388,7 @@ def export_review_queue(report, out_dir: str, *,
               "b", "split_b", "distance", "uncertainty", "fusion_score", "relation",
               "window_a", "window_b", "embedding_distance", "nmad16",
               "color_embedding_distance",
-              "opponent_embedding_distance",
+              "opponent_embedding_distance", "neural_distance",
               "crop_a", "crop_b", "decision", "notes"]
     with open(os.path.join(out_dir, "review.csv"), "w", encoding="utf-8",
               newline="") as fh:
@@ -311,6 +407,7 @@ def export_review_queue(report, out_dir: str, *,
                     v.get("color_embedding_distance"),
                 "opponent_embedding_distance":
                     v.get("opponent_embedding_distance"),
+                "neural_distance": item.get("neural_distance"),
             })
 
     rows = []
@@ -330,6 +427,8 @@ def export_review_queue(report, out_dir: str, *,
             meta.append(f"embedding {v['embedding_distance']:.4f}")
         if v.get("nmad16") is not None:
             meta.append(f"nMAD16 {v['nmad16']:.1f}")
+        if item.get("neural_distance") is not None:
+            meta.append(f"neural {item['neural_distance']:.4f}")
         figures = []
         for side in ("a", "b"):
             crop = item.get(f"crop_{side}")
