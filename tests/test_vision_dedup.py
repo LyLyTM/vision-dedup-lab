@@ -63,6 +63,7 @@ from vision_dedup.verify import (color_embedding, embedding_distance,  # noqa: E
 from vision_dedup.thresholds import (auc_lower_is_positive,      # noqa: E402
                                      bootstrap_threshold_ci,
                                      calibrate_from_distances, fpr_at,
+                                     implied_duplicate_fraction,
                                      quantile, recall_at,
                                      threshold_at_fpr,
                                      threshold_at_recall,
@@ -2460,6 +2461,44 @@ class TestThresholdCalibration(unittest.TestCase):
         self.assertEqual(rep.source_fpr, 0.0)
         self.assertEqual(rep.target_fpr, 0.5)
         self.assertAlmostEqual(rep.fpr_delta, 0.5)
+
+    def test_implied_duplicate_fraction_known_values(self):
+        # CIFAR-100 v0.23 shape: rate 0.901, floor 0.01 -> ~0.900.
+        est = implied_duplicate_fraction(901, 1000, 0.01)
+        self.assertAlmostEqual(est.rate, 0.901)
+        self.assertAlmostEqual(est.implied, 0.900, places=3)
+        self.assertLess(est.ci_low, est.implied)
+        self.assertLess(est.implied, est.ci_high)
+        self.assertFalse(est.consistent_with_zero)
+        # Tiny v0.24 dirty queue: 7/271 at floor 0.005.  The point
+        # estimate is small and the interval must show the noise.
+        tiny = implied_duplicate_fraction(7, 271, 0.005)
+        self.assertAlmostEqual(tiny.implied, 0.021, places=3)
+        self.assertGreater(tiny.ci_high - tiny.ci_low, 0.039)
+        # Below the floor: raw estimate goes negative, not clamped.
+        below = implied_duplicate_fraction(1, 1000, 0.01)
+        self.assertLess(below.implied, 0.0)
+        # 1/1000 is significantly *below* the 0.01 floor: the whole
+        # interval is negative, which clamping would have hidden.
+        self.assertLess(below.ci_high, 0.0)
+        near = implied_duplicate_fraction(8, 1000, 0.01)
+        self.assertTrue(near.consistent_with_zero)
+        # Same rate, 100x the pairs: interval shrinks ~10x.
+        big = implied_duplicate_fraction(700, 27100, 0.005)
+        self.assertLess(big.ci_high - big.ci_low,
+                        (tiny.ci_high - tiny.ci_low) / 5)
+        # Zero same-label still yields a finite upper bound.
+        zero = implied_duplicate_fraction(0, 271, 0.005)
+        self.assertLess(zero.implied, 0.0)
+        self.assertGreater(zero.ci_high, 0.0)
+
+    def test_implied_duplicate_fraction_rejects_bad_input(self):
+        for args in ((5, 4, 0.01), (-1, 10, 0.01), (1, 0, 0.01),
+                     (1, 10, 1.0), (1, 10, -0.1)):
+            with self.assertRaises(ValueError):
+                implied_duplicate_fraction(*args)
+        with self.assertRaises(ValueError):
+            implied_duplicate_fraction(1, 10, 0.01, z=0.0)
 
     def test_quantile_nearest_rank(self):
         self.assertEqual(quantile([3, 1, 2], 0.5), 2)

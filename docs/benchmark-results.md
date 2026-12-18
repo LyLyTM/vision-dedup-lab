@@ -568,3 +568,18 @@ Nhận xét: ba embedding trả lời ba câu hỏi khác nhau. Luma mù màu ho
 
 - Evidence 167/223 cặp mở rộng trần gọi tên cửa sổ lưới (`grid70@x,y`); cache mở rộng lạnh 0/80 hit/miss → ấm 80/0, đổi thang cùng file 0/80 (tính lại), cache v2 cũ vẫn phục vụ thang chuẩn.
 - Đọc kết quả: nối thang vào công cụ không đổi kết luận vận hành v0.27 — mở rộng chỉ sau kiểm chứng opponent. Ảnh tổng hợp mịn va chạm mạnh hơn ảnh thật (cặp giả trần gấp 6,8 so hàng đợi CIFAR-10 gấp 3,0 ở mục 21) nên tỉ lệ tuyệt đối không chuyển thẳng; PGM xám làm opponent suy biến luma ở benchmark này.
+
+## 23. Hàng đợi bẩn thang mở rộng trên Tiny ImageNet (v0.29)
+
+`benchmarks/bench_extended_tiny_queue.py` (~1.368 giây): đúng tập con v0.24 (1.000 val × 10.000 train, stride 10/10), băm thang mở rộng 76 cửa sổ một lần (604,1 giây, 54,9 ms/ảnh), segment-first chính xác ≤8 (760.000 cửa sổ index, 659.253.486 eval, ít hơn brute force 57,76 tỷ cặp cửa sổ 88×, 748,7 giây), kiểm chứng opponent c4/s16 + nMAD16 trên cặp cửa sổ thắng (14,6 giây/1.429 cặp). Hàng đợi chuẩn khôi phục từ tiền tố 35 hash và tái lập nguyên vẹn v0.24: 271 cặp, 7 cùng nhãn. Mọi tỉ lệ kèm implied-duplicate + khoảng Wilson 95% (`implied_duplicate_fraction`, sàn 0,005) vì đếm cùng nhãn nhỏ.
+
+| ngưỡng | chuẩn 35w cặp/val/cùng nhãn/implied [CI] | mở rộng 76w cặp/val/cùng nhãn/implied [CI] |
+|---|---|---|
+| ≤4 | 2 / 2 (0,20%) / 0,000 / −0,005 [−0,005; 0,656] | 18 / 6 (0,60%) / 0,000 / −0,005 [−0,005; 0,172] |
+| ≤6 | 22 / 18 (1,80%) / 0,045 / 0,041 [0,003; 0,214] | 169 / 87 (8,70%) / 0,036 / 0,031 [0,011; 0,071] |
+| ≤8 | 271 / 165 (16,50%) / 0,026 / 0,021 [0,008; 0,048] | 1.429 / 459 (45,90%) / 0,027 / 0,022 [0,015; 0,031] |
+
+- Cặp mới ở ≤8: 1.158 cặp, chạm 404 val (40,40%), cùng nhãn 0,027 (31), implied 0,022 [0,014; 0,033]; cửa sổ thắng là lưới thêm vào ở 1.167/1.429 cặp mở rộng (1.158/1.158 cặp mới). Bậc khoảng cách mở rộng: =0: 1/0,000; =2: 5/0,000; =4: 12/0,000; =6: 151/0,040; =8: 1.260/0,025 — đảo ngược CIFAR-10 mục 21 (bậc 0/2 cùng nhãn 1,000). Ngoại suy full 10k×100k ở ≤8: chuẩn ~27.100 cặp, mở rộng ~142.900 cặp.
+- Kiểm chứng hàng đợi mở rộng ≤8: opponent AUC 0,620, nMAD16 AUC 0,623 (chuẩn: 0,726/0,752; cặp mới riêng: 0,593/0,594). Opponent ≤0,026/≤0,035: 0 cặp; ≤0,075: 5 cặp/0,200 (cả 5 là cặp mới; chuẩn ≤0,075: 0 cặp); ≤0,10: 8/0,125. nMAD16 ≤15: mở rộng 72/0,069, chuẩn 10/0,200, cặp mới 62/0,048.
+- Đọc kết quả: thang mở rộng ngập gấp 5,3 ở Tiny (CIFAR gấp 3,0) nhưng tỉ lệ cùng nhãn/implied không rơi — mô hình implied không phân biệt được "tìm thêm trùng thật" với "ảnh cùng lớp va chạm tỉ lệ theo số cửa sổ". Opponent không cắt sạch theo proxy như CIFAR, nhưng trùng thật ở Tiny khác nhãn (v0.24) nên proxy không phán quyết được 5 cặp opponent giữ lại. Kết luận vận hành: không xuất hàng đợi trần, không tin cut-off CIFAR là sạch ở Tiny; cần verdict tay.
+- Giới hạn: một tập con; đếm cùng nhãn nhỏ; implied là cận dưới khi trùng khác nhãn tồn tại.

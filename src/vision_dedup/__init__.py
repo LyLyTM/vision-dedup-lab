@@ -31,10 +31,12 @@ from .twostage import (PairMatch, SegmentMatch, SegmentSearchResult,
                        TwoStageResult, VerifiedMatch, region_mad,
                        segment_index_search, segment_match_search,
                        two_stage_search, verify_segment_matches)
-from .thresholds import (ThresholdCalibration, TransferReport,
+from .thresholds import (ImpliedDuplicate, ThresholdCalibration,
+                         TransferReport,
                          auc_lower_is_positive,
                          bootstrap_threshold_ci,
-                         calibrate_from_distances, fpr_at, quantile,
+                         calibrate_from_distances, fpr_at,
+                         implied_duplicate_fraction, quantile,
                          recall_at, threshold_at_fpr,
                          threshold_at_recall,
                          threshold_calibration_to_markdown,
@@ -48,7 +50,7 @@ from .verify import (VerificationFeatures, WindowSupport,
                      region_embedding, region_embedding_distance,
                      region_gradient_mad, window_support)
 
-__version__ = "0.28.0"
+__version__ = "0.29.0"
 __all__ = [
     "BKTree", "MultiIndex", "UnionFind", "HASHERS", "SEGMENT_WINDOWS",
     "EXTENDED_SEGMENT_WINDOWS", "SEGMENT_LADDERS", "segment_ladder",
@@ -78,9 +80,10 @@ __all__ = [
     "segment_index_search", "two_stage_search", "SegmentMatch",
     "SegmentSearchResult", "VerifiedMatch", "region_mad",
     "segment_match_search", "verify_segment_matches",
-    "ThresholdCalibration", "TransferReport",
+    "ImpliedDuplicate", "ThresholdCalibration", "TransferReport",
     "auc_lower_is_positive", "bootstrap_threshold_ci",
-    "calibrate_from_distances", "fpr_at", "quantile", "recall_at",
+    "calibrate_from_distances", "fpr_at",
+    "implied_duplicate_fraction", "quantile", "recall_at",
     "threshold_at_fpr", "threshold_at_recall",
     "threshold_calibration_to_markdown", "transfer_report",
     "VerificationFeatures", "WindowSupport", "color_embedding",

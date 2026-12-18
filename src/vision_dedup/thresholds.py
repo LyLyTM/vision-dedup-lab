@@ -262,3 +262,70 @@ def threshold_calibration_to_markdown(
         lines.append(f"| FPR {target:.3f} | {thr_text} | "
                      f"{rec:.3f} | {fpr:.4f} |")
     return "\n".join(lines) + "\n"
+
+
+@dataclass(frozen=True)
+class ImpliedDuplicate:
+    """Duplicate fraction implied by a same-label proxy rate (v0.29).
+
+    ``implied`` is the raw estimate ``(rate - base) / (1 - base)`` and
+    may be negative when the observed rate sits below the random-pair
+    floor -- that is evidence *against* duplicates, and clamping it to
+    zero would hide how far below the floor the sample fell.  The
+    interval is a Wilson score interval for the rate, mapped through
+    the same linear transform, so it can also cross zero.
+    """
+
+    same_label: int
+    total: int
+    base_rate: float
+    rate: float
+    implied: float
+    ci_low: float
+    ci_high: float
+
+    @property
+    def consistent_with_zero(self) -> bool:
+        """True when the interval includes no duplicates at all."""
+        return self.ci_low <= 0.0 <= self.ci_high
+
+
+def implied_duplicate_fraction(same_label: int, total: int,
+                               base_rate: float,
+                               z: float = 1.96) -> ImpliedDuplicate:
+    """Estimate the duplicate fraction behind a same-label rate.
+
+    Model: a fraction ``f`` of the candidate pairs are true
+    duplicates (same label with probability 1) and the rest are
+    collisions, same-label at the random-pair ``base_rate`` (1/n_classes
+    for a balanced dataset, measured in v0.23/v0.24).  Then
+    ``rate = f + (1 - f) * base_rate``, so
+    ``f = (rate - base_rate) / (1 - base_rate)``.
+
+    The point estimate alone misleads when the same-label count is
+    single-digit (Tiny ImageNet v0.24: 7 of 271), so a Wilson interval
+    (``z`` = 1.96 for ~95%) is always returned alongside.  The model
+    itself breaks when duplicates carry *different* labels -- v0.24
+    found all 27 exact Tiny duplicates did -- in which case this is a
+    lower bound at best, never a measurement.
+    """
+    if total <= 0:
+        raise ValueError(f"total must be > 0, got {total}")
+    if not 0 <= same_label <= total:
+        raise ValueError(
+            f"same_label must be in [0, total], got {same_label}/{total}")
+    if not 0.0 <= base_rate < 1.0:
+        raise ValueError(f"base_rate must be in [0, 1), got {base_rate}")
+    if z <= 0 or not math.isfinite(z):
+        raise ValueError(f"z must be positive and finite, got {z}")
+    rate = same_label / total
+    denom = 1.0 + z * z / total
+    centre = (rate + z * z / (2 * total)) / denom
+    half = (z * math.sqrt(rate * (1.0 - rate) / total
+                          + z * z / (4 * total * total)) / denom)
+    scale = 1.0 - base_rate
+    return ImpliedDuplicate(
+        same_label=same_label, total=total, base_rate=base_rate,
+        rate=rate, implied=(rate - base_rate) / scale,
+        ci_low=(centre - half - base_rate) / scale,
+        ci_high=(centre + half - base_rate) / scale)
