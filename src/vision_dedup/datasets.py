@@ -42,6 +42,24 @@ def cifar10_record_to_gray(record: bytes) -> Matrix:
             for y in range(32)]
 
 
+def cifar10_record_to_rgb(record: bytes) -> Tuple[Matrix, Matrix, Matrix]:
+    """Convert one 3073-byte CIFAR-10 binary record to (R, G, B) planes.
+
+    Colour-aware verification (vision_dedup.verify.region_color_mad)
+    needs the channels the luma projection discards.
+    """
+    if len(record) != _RECORD_BYTES:
+        raise ValueError(
+            f"CIFAR-10 record must be {_RECORD_BYTES} bytes, "
+            f"got {len(record)}")
+    planes = []
+    for start in (1, 1025, 2049):
+        plane = record[start:start + 1024]
+        planes.append([[float(plane[y * 32 + x]) for x in range(32)]
+                       for y in range(32)])
+    return planes[0], planes[1], planes[2]
+
+
 def iter_cifar10_binary(
         directory: str) -> Iterator[Tuple[str, int, int, Matrix, bytes]]:
     """Yield ``(split, index, label, gray, raw_pixels)`` per image.

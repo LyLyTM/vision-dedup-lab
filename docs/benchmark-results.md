@@ -239,3 +239,37 @@ Phía còn lại của đánh đổi, biến đổi trồng vào 300 ảnh test 
 | Sáng + nhiễu (không crop) | 1,000 | 1,000 | 1,000 | 1,000 | 0,293 | 1,000 |
 
 Nhận xét: ngưỡng segment chặt mua độ chính xác bằng recall crop — ≤2 cùng nhãn 1,000 nhưng recall crop chỉ 0,02–0,06, vô dụng cho đúng việc segment-first sinh ra để làm. Kiểm chứng theo vùng cắt lũ cặp 701 → 79 (nMAD ≤15) trong khi giữ 0,75–0,80 recall crop thuần và 0,743 crop+sáng+nhiễu; MAD thô giữ crop thuần tốt hơn một chút nhưng sụp trước thay đổi độ sáng (0,143), đúng loại khác biệt phổ biến nhất giữa các bản sao và là thứ chính pHash bỏ qua. Không điểm vận hành nào ở 32×32 cho cả recall crop cao lẫn độ chính xác cao: kiến trúc đúng là hai giai đoạn cho rò rỉ cùng khung, segment-first + nMAD làm bộ sinh ứng viên crop cho tầng kiểm chứng mạnh hơn (embedding/kiểm tra tay).
+
+## 9. Tầng kiểm chứng mạnh hơn cho ứng viên crop (v0.10)
+
+Sinh bởi `benchmarks/bench_verify_cifar10.py <cifar-10-batches-bin>` (cùng tập con chính xác 1.000 × 10.000 và cùng biến đổi trồng như mục 8; tổng 507 giây). v0.9 kiểm chứng ứng viên segment-first bằng một con số duy nhất — nMAD luma 16×16 của cặp cửa sổ thắng. v0.10 đo thêm các tín hiệu kiểm chứng (`vision_dedup.verify.pair_features`, 5,6 ms/cặp): độ hỗ trợ cửa sổ (số cặp cửa sổ / số cửa sổ phân biệt khớp ≤8, khoảng cách tốt thứ hai — miễn phí, chỉ dùng hash đã có), nMAD đa thang 8/16/32, MAD độ lớn gradient Sobel, nMAD màu theo kênh, và embedding DCT nhẹ (hệ số tần số thấp 8×8 hoặc 4×4 liên tục, bỏ DC, chuẩn hoá L2, khoảng cách cosine — đúng thông tin pHash lượng tử hoá thành bit, giữ lại độ lớn).
+
+AUC tách cặp trồng thật (gộp 4 biến đổi crop, điều kiện segment ≤8: 1.063/1.200 cặp) khỏi 382 cặp ứng viên khác nhãn, và AUC proxy cùng nhãn trong tập con (319 cùng / 382 khác; cùng nhãn là proxy nhiễu — trùng thật thì cùng nhãn nhưng đa số cặp cùng nhãn không phải trùng):
+
+| Tín hiệu | AUC trồng thật | AUC cùng nhãn | Trung vị trồng / khác nhãn |
+|---|---|---|---|
+| **Embedding DCT 8×8** | **0,997** | **0,695** | 0,028 / 0,362 |
+| Embedding DCT 4×4 | 0,997 | 0,680 | 0,013 / 0,322 |
+| nMAD màu theo kênh | 0,982 | 0,634 | 10,4 / 35,3 |
+| nMAD32 | 0,974 | 0,633 | 10,3 / 34,5 |
+| nMAD16 (v0.9) | 0,973 | 0,635 | 10,1 / 33,5 |
+| nMAD8 | 0,965 | 0,632 | 10,4 / 33,3 |
+| MAD gradient | 0,942 | 0,600 | 11,1 / 28,1 |
+| Khoảng cách tốt thứ hai | 0,902 | 0,646 | 8 / 12 |
+| Hỗ trợ cửa sổ (cặp ≤8) | 0,852 | 0,598 | 3 / 1 |
+
+Điểm vận hành ở recall crop trồng gộp ~0,75 (ngưỡng chọn từ phân vị cặp trồng, tiền điều kiện segment ≤8; recall tính trên 1.063 cặp trồng đã qua segment ≤8):
+
+| Kiểm chứng | Ngưỡng | Cặp còn lại | Ảnh test chạm | Cùng nhãn |
+|---|---|---|---|---|
+| **Embedding DCT 8×8** | ≤0,045 | **21** | 16 (1,60%) | **1,000** |
+| Embedding DCT 4×4 | ≤0,024 | 23 | 15 (1,50%) | 1,000 |
+| nMAD màu | ≤13,19 | 42 | 18 (1,80%) | 0,810 |
+| nMAD32 | ≤13,04 | 49 | 20 (2,00%) | 0,796 |
+| nMAD16 | ≤12,81 | 55 | 23 (2,30%) | 0,745 |
+| MAD gradient | ≤14,14 | 77 | 34 (3,40%) | 0,597 |
+| Hỗ trợ ≥2 cặp cửa sổ | ≥2 | 139 | 69 (6,90%) | 0,691 (recall 0,790) |
+
+Kết hợp AND với luật v0.9 (segment ≤8 + nMAD16 ≤15: 79 cặp, cùng nhãn 0,696, recall trồng gộp 0,876): thêm embedding8 ≤0,072 giữ 95% cặp trồng của luật gốc mà cắt còn **19 cặp, cùng nhãn 1,000**; thêm nMAD màu ≤13,80 giữ 90% còn 45 cặp/0,822; thêm khoảng cách tốt thứ hai ≤10 giữ 98% còn 61 cặp/0,754. Hỗ trợ cửa sổ dạng ngưỡng ≥2 không kết hợp thêm được ở mức giữ ≥90% (đa số cặp trồng qua nMAD chỉ có đúng 1 cặp cửa sổ ≤8 — thang cửa sổ thưa ở 32×32).
+
+Nhận xét: embedding DCT nhẹ là tầng kiểm chứng thắng áp đảo và gần như miễn phí — không model, không trọng số, chỉ giữ lại độ lớn hệ số mà pHash vứt đi khi lượng tử hoá thành bit. Ở cùng recall crop trồng 0,75, nó giữ 21 cặp cùng nhãn 1,000 so với 55 cặp/0,745 của nMAD16; AUC trồng thật 0,997 nghĩa là gần như mọi cặp crop thật đều gần nhau trong không gian hệ số hơn mọi va chạm khác nhãn. nMAD màu đứng thứ hai (màu là thông tin phép chiếu luma vứt đi), nMAD32 nhỉnh hơn nMAD16 một chút, gradient yếu nhất trong các so sánh pixel, hỗ trợ cửa sổ yếu khi đứng một mình nhưng miễn phí. Recall từng biến đổi ở ngưỡng embedding ≤0,045: crop tâm 0,690, góc 0,630, dải ngang 0,670, crop+sáng+nhiễu 0,667, sáng+nhiễu không crop 1,000 — thấp hơn nMAD16≤15 từng biến đổi (0,75–0,80) vì ngưỡng embedding chọn ở recall gộp 0,75 chặt hơn; đánh đổi nằm ở ngưỡng, không phải ở tín hiệu. Giới hạn còn lại: 21 cặp cùng nhãn 1,000 vẫn là proxy — cần kiểm tra tay/embedding học sâu để khẳng định trùng thật, và ngưỡng 0,045 hiệu chuẩn trên CIFAR-10 32×32, dataset khác phải hiệu chuẩn lại.

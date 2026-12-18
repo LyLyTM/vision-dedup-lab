@@ -21,7 +21,12 @@ from vision_dedup.scan import scan                           # noqa: E402
 from vision_dedup.datasets import (CIFAR10_CLASSES,          # noqa: E402
                                    cifar10_class_counts,
                                    cifar10_record_to_gray,
+                                   cifar10_record_to_rgb,
                                    iter_cifar10_binary)
+from vision_dedup.verify import (embedding_distance, pair_features,  # noqa: E402
+                                 region_color_mad, region_embedding,
+                                 region_embedding_distance,
+                                 region_gradient_mad, window_support)
 from vision_dedup.twostage import (SegmentMatch, region_mad,  # noqa: E402
                                    segment_index_search,
                                    segment_match_search, two_stage_search,
@@ -792,6 +797,153 @@ class TestSegmentFirst(unittest.TestCase):
         empty = segment_match_search({}, {})
         self.assertEqual(empty.matches, ())
         self.assertEqual(empty.indexed_windows, 0)
+
+
+class TestVerify(unittest.TestCase):
+    """v0.10 stronger verification features."""
+
+    def test_window_support_matches_brute_force(self):
+        rng = random.Random(7)
+        for _ in range(30):
+            q = tuple(rng.getrandbits(64) for _ in range(35))
+            r = tuple(rng.getrandbits(64) for _ in range(35))
+            sup = window_support(q, r, threshold=20)
+            dists = sorted(hamming(a, b) for a in q for b in r)
+            self.assertEqual(sup.best, dists[0])
+            self.assertEqual(sup.second_best, dists[1])
+            self.assertEqual(sup.pairs_within,
+                             sum(d <= 20 for d in dists))
+            self.assertEqual(
+                sup.query_windows_within,
+                sum(any(hamming(a, b) <= 20 for b in r) for a in q))
+            self.assertEqual(
+                sup.reference_windows_within,
+                sum(any(hamming(a, b) <= 20 for a in q) for b in r))
+
+    def test_window_support_crop_beats_collision(self):
+        img = make_image(61)
+        cropped = CROP_TRANSFORMS["center_crop66"](img, 1)
+        unrelated = make_image(62)
+        sup_crop = window_support(segment_hashes(cropped),
+                                  segment_hashes(img))
+        sup_other = window_support(segment_hashes(unrelated),
+                                   segment_hashes(img))
+        self.assertLessEqual(sup_crop.best, 8)
+        self.assertGreaterEqual(sup_crop.pairs_within, 1)
+        self.assertGreater(sup_other.best, sup_crop.best)
+        self.assertEqual(sup_other.pairs_within, 0)
+
+    def test_window_support_validation(self):
+        with self.assertRaises(ValueError):
+            window_support((), (1,))
+        with self.assertRaises(ValueError):
+            window_support((1,), (2,), threshold=-1)
+        single = window_support((0,), (0,))
+        self.assertEqual((single.best, single.second_best), (0, 0))
+
+    def test_gradient_mad_brightness_invariant(self):
+        img = make_image(63)
+        # No clipping at these levels for the smooth synthetic image
+        # is not guaranteed, so allow a small residue; unrelated
+        # images must be far larger.
+        self.assertLess(region_gradient_mad(brightness(img, 20), 0,
+                                            img, 0), 3.0)
+        self.assertEqual(region_gradient_mad(img, 0, img, 0), 0.0)
+        self.assertGreater(
+            region_gradient_mad(make_image(64), 0, img, 0), 10.0)
+        with self.assertRaises(ValueError):
+            region_gradient_mad(img, 0, img, 0, size=2)
+        with self.assertRaises(ValueError):
+            region_gradient_mad(img, -1, img, 0)
+
+    def test_color_mad_sees_what_luma_misses(self):
+        # Same luma pattern, swapped colour layout: channel planes
+        # permuted. Luma of (r,g,b) vs (b,g,r) differs unless r=b,
+        # so build channels where luma is identical by construction:
+        # gray base + red/blue offsets that cancel in luma weights
+        # is fragile; instead compare colour MAD of a permuted copy
+        # against itself and against the original ordering.
+        base = make_image(65)
+        inv = [[255.0 - v for v in row] for row in base]
+        chans_a = (base, inv, base)
+        chans_b = (inv, base, inv)  # every channel flipped
+        self.assertEqual(region_color_mad(chans_a, 0, chans_a, 0), 0.0)
+        self.assertGreater(region_color_mad(chans_a, 0, chans_b, 0),
+                           20.0)
+        # Per-channel brightness shift is normalized away.
+        shifted = tuple(brightness(c, 15) for c in chans_a)
+        self.assertLess(region_color_mad(shifted, 0, chans_a, 0), 5.0)
+        with self.assertRaises(ValueError):
+            region_color_mad((), 0, chans_a, 0)
+        with self.assertRaises(ValueError):
+            region_color_mad(chans_a, 0, chans_a[:2], 0)
+
+    def test_embedding_properties(self):
+        img = make_image(66)
+        emb = region_embedding(img, 0)
+        self.assertEqual(len(emb), 63)
+        self.assertAlmostEqual(sum(v * v for v in emb), 1.0, places=9)
+        self.assertEqual(region_embedding_distance(img, 0, img, 0), 0.0)
+        # Brightness shift only moves DC, which is dropped (clipping
+        # leaves a small residue).
+        self.assertLess(
+            region_embedding_distance(brightness(img, 20), 0, img, 0),
+            0.05)
+        self.assertGreater(
+            region_embedding_distance(make_image(67), 0, img, 0), 0.3)
+        self.assertEqual(len(region_embedding(img, 0, coeffs=4)), 15)
+        # Flat window: zero embedding, distance rules.
+        flat = [[128.0] * 32 for _ in range(32)]
+        self.assertTrue(all(v == 0.0
+                            for v in region_embedding(flat, 0)))
+        self.assertEqual(region_embedding_distance(flat, 0, flat, 0),
+                         0.0)
+        self.assertEqual(region_embedding_distance(flat, 0, img, 0),
+                         1.0)
+        with self.assertRaises(ValueError):
+            region_embedding(img, 0, coeffs=1)
+        with self.assertRaises(ValueError):
+            embedding_distance((1.0,), (1.0, 2.0))
+
+    def test_embedding_signs_match_phash_bits(self):
+        # The embedding keeps the coefficients pHash thresholds:
+        # sign pattern vs median must reproduce the pHash bits.
+        img = make_image(68)
+        emb = region_embedding(img, 0)
+        # DC dropped and L2-normalised: relative order preserved.
+        coeffs = [0.0] + list(emb)  # DC placeholder, excluded below
+        rest = sorted(coeffs[1:])
+        median = rest[len(rest) // 2]
+        bits = [c > median for c in coeffs[1:]]
+        hash_bits = [(phash(img) >> (62 - i)) & 1 == 1
+                     for i in range(63)]
+        self.assertEqual(bits, hash_bits)
+
+    def test_pair_features_bundle(self):
+        img = make_image(69)
+        cropped = CROP_TRANSFORMS["center_crop66"](img, 1)
+        feats = pair_features(cropped, segment_hashes(cropped), 0,
+                              img, segment_hashes(img), 2)
+        self.assertEqual(feats.segment_distance, feats.support.best)
+        self.assertLessEqual(feats.segment_distance, 8)
+        self.assertTrue(feats.color_nmad != feats.color_nmad)  # NaN
+        chans = (img, img, img)
+        crop_chans = (cropped, cropped, cropped)
+        feats_c = pair_features(cropped, segment_hashes(cropped), 0,
+                                img, segment_hashes(img), 2,
+                                query_channels=crop_chans,
+                                reference_channels=chans)
+        self.assertAlmostEqual(feats_c.color_nmad, feats_c.nmad16,
+                               places=9)
+
+    def test_cifar10_record_to_rgb(self):
+        record = bytes([3]) + bytes([10]) * 1024 + bytes([20]) * 1024 \
+            + bytes([30]) * 1024
+        r, g, b = cifar10_record_to_rgb(record)
+        self.assertEqual((r[0][0], g[0][0], b[0][0]), (10.0, 20.0, 30.0))
+        self.assertEqual((len(r), len(r[0])), (32, 32))
+        with self.assertRaises(ValueError):
+            cifar10_record_to_rgb(b"short")
 
 
 if __name__ == "__main__":

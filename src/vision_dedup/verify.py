@@ -1,0 +1,280 @@
+"""Stronger verification for segment-first crop candidates (v0.10).
+
+v0.9 verified a segment-first candidate by one number: the
+mean-normalized pixel MAD (nMAD) of the single winning window pair.
+On the exact 1,000 x 10,000 CIFAR-10 subset, segment <= 8 + nMAD <= 15
+cut the 701-pair flood to 79 pairs at same-label 0.696 while keeping
+0.75-0.80 of planted crops. That leaves two questions this module
+answers with features, measured in benchmarks/bench_verify_cifar10.py:
+
+* Is the winning window pair *supported*? A real crop duplicate
+  frames the same content at several neighbouring ladder rungs, so
+  many window pairs should be close; a chance collision between
+  unrelated 32x32 images is usually one isolated window pair.
+  :func:`window_support` counts window pairs within a threshold and
+  the distinct query windows that have a close partner -- evidence
+  that costs nothing beyond the hashes already computed.
+
+* Does a richer comparison of the winning regions separate better
+  than luma nMAD at 16x16? Candidates, all zero-dependency:
+  multi-scale nMAD (8/16/32), gradient-magnitude MAD (structure
+  without brightness), per-channel colour nMAD (the luma projection
+  throws colour away -- two different-coloured objects can share a
+  luma pattern), and a light DCT embedding: the continuous 8x8
+  low-frequency coefficients the pHash binarises, L2-normalised with
+  DC dropped, compared by cosine distance. The embedding is the
+  cheapest possible "feature" -- no model, no weights -- and it
+  keeps the coefficient magnitudes the hash discards.
+
+:func:`pair_features` bundles everything for one candidate pair so a
+benchmark (or a caller with labelled pairs) can pick thresholds on
+evidence instead of folklore. No combined score is baked in: the
+right operating point depends on how much manual review a dataset
+owner can afford, and the benchmark reports the trade-offs.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Sequence, Tuple
+
+from .hashes import (Matrix, SEGMENT_WINDOWS, _dct2d_low, crop_fraction,
+                     hamming, resize_bilinear)
+from .twostage import region_mad
+
+
+def _check_window(name: str, win: int) -> None:
+    if not 0 <= win < len(SEGMENT_WINDOWS):
+        raise ValueError(
+            f"{name} must be in [0, {len(SEGMENT_WINDOWS)}), got {win}")
+
+
+def _window_pixels(img: Matrix, window: int, size: int) -> Matrix:
+    return resize_bilinear(
+        crop_fraction(img, *SEGMENT_WINDOWS[window]), size, size)
+
+
+# ------------------------------------------------------------ support
+@dataclass(frozen=True)
+class WindowSupport:
+    """How much of the ladder agrees, not just the single best pair."""
+
+    best: int             # minimum window-pair distance (= segment dist)
+    second_best: int      # second-smallest window-pair distance
+    pairs_within: int     # window pairs within the threshold
+    query_windows_within: int    # distinct query windows with a partner
+    reference_windows_within: int
+
+
+def window_support(query_segments: Sequence[int],
+                   reference_segments: Sequence[int],
+                   threshold: int = 8) -> WindowSupport:
+    """Support statistics over all window pairs of two segment tuples.
+
+    ``second_best`` is the second-smallest of the |Q| x |R| pairwise
+    distances (counting multiplicity): a duplicate supported at two
+    neighbouring rungs has a small second-best, an isolated chance
+    collision does not.
+    """
+    if threshold < 0:
+        raise ValueError(f"threshold must be >= 0, got {threshold}")
+    if not query_segments or not reference_segments:
+        raise ValueError("segment tuples must be non-empty")
+    distances = []
+    pairs_within = 0
+    query_hit = [False] * len(query_segments)
+    reference_hit = [False] * len(reference_segments)
+    for qi, q in enumerate(query_segments):
+        for ri, r in enumerate(reference_segments):
+            d = hamming(q, r)
+            distances.append(d)
+            if d <= threshold:
+                pairs_within += 1
+                query_hit[qi] = True
+                reference_hit[ri] = True
+    distances.sort()
+    return WindowSupport(
+        best=distances[0],
+        second_best=distances[1] if len(distances) > 1 else distances[0],
+        pairs_within=pairs_within,
+        query_windows_within=sum(query_hit),
+        reference_windows_within=sum(reference_hit),
+    )
+
+
+# ------------------------------------------------- region comparisons
+def region_gradient_mad(query_img: Matrix, query_window: int,
+                        reference_img: Matrix, reference_window: int,
+                        size: int = 16) -> float:
+    """MAD of Sobel gradient magnitudes of the two windows.
+
+    Gradient magnitude is invariant to a constant brightness shift by
+    construction (no mean subtraction needed) and reacts to edge
+    structure rather than absolute tone. Windows are resized to
+    ``size`` square first, like :func:`region_mad`.
+    """
+    if size < 3:
+        raise ValueError(f"size must be >= 3 for Sobel, got {size}")
+    _check_window("query_window", query_window)
+    _check_window("reference_window", reference_window)
+    ga = _sobel_magnitude(_window_pixels(query_img, query_window, size))
+    gb = _sobel_magnitude(
+        _window_pixels(reference_img, reference_window, size))
+    total = 0.0
+    count = 0
+    for row_a, row_b in zip(ga, gb):
+        for va, vb in zip(row_a, row_b):
+            total += abs(va - vb)
+            count += 1
+    return total / count
+
+
+def _sobel_magnitude(img: Matrix) -> Matrix:
+    """Sobel gradient magnitude, interior pixels only ((n-2) square)."""
+    out: Matrix = []
+    for y in range(1, len(img) - 1):
+        row = []
+        for x in range(1, len(img[0]) - 1):
+            gx = (img[y - 1][x + 1] + 2 * img[y][x + 1] + img[y + 1][x + 1]
+                  - img[y - 1][x - 1] - 2 * img[y][x - 1]
+                  - img[y + 1][x - 1])
+            gy = (img[y + 1][x - 1] + 2 * img[y + 1][x] + img[y + 1][x + 1]
+                  - img[y - 1][x - 1] - 2 * img[y - 1][x]
+                  - img[y - 1][x + 1])
+            row.append(math.hypot(gx, gy) / 4.0)
+        out.append(row)
+    return out
+
+
+def region_color_mad(query_channels: Sequence[Matrix], query_window: int,
+                     reference_channels: Sequence[Matrix],
+                     reference_window: int, size: int = 16,
+                     normalize: bool = True) -> float:
+    """Mean per-channel region MAD (colour-aware verification).
+
+    ``query_channels`` / ``reference_channels`` are equal-length
+    sequences of per-channel matrices (e.g. R, G, B planes). Each
+    channel is compared with :func:`region_mad` -- mean-normalized
+    per channel by default, so a white-balance/brightness shift
+    contributes ~0 while a genuinely different colour layout does
+    not hide inside the luma projection.
+    """
+    if not query_channels or len(query_channels) != len(reference_channels):
+        raise ValueError("channel sequences must be non-empty and "
+                         "equal length")
+    total = 0.0
+    for q_chan, r_chan in zip(query_channels, reference_channels):
+        total += region_mad(q_chan, query_window, r_chan,
+                            reference_window, size=size,
+                            normalize=normalize)
+    return total / len(query_channels)
+
+
+def region_embedding(img: Matrix, window: int,
+                     coeffs: int = 8) -> Tuple[float, ...]:
+    """Light DCT embedding of one ladder window.
+
+    The window is resized to 32x32 (the pHash working size), its
+    low-frequency ``coeffs`` x ``coeffs`` DCT block is taken, the DC
+    term dropped (brightness invariance), and the rest L2-normalised.
+    This is exactly the information pHash thresholds into bits, kept
+    continuous. A flat window has no AC energy and embeds to zeros.
+    """
+    if coeffs < 2 or coeffs > 32:
+        raise ValueError(f"coeffs must be in [2, 32], got {coeffs}")
+    _check_window("window", window)
+    small = _window_pixels(img, window, 32)
+    dct = _dct2d_low(small, coeffs)
+    flat = [dct[y][x] for y in range(coeffs) for x in range(coeffs)][1:]
+    norm = math.sqrt(sum(v * v for v in flat))
+    # A flat window's AC coefficients are floating-point residue
+    # (~1e-12 of DC); normalising them would amplify noise into a
+    # unit vector, so treat relatively-zero AC energy as flat.
+    if norm <= 1e-9 * max(1.0, abs(dct[0][0])):
+        return tuple(0.0 for _ in flat)
+    return tuple(v / norm for v in flat)
+
+
+def embedding_distance(a: Sequence[float], b: Sequence[float]) -> float:
+    """Cosine distance ``1 - cos`` in [0, 2] for embedding vectors.
+
+    Two zero embeddings (both flat windows) are distance 0; a flat
+    window against a textured one is distance 1.
+    """
+    if len(a) != len(b) or not a:
+        raise ValueError("embeddings must be non-empty and equal length")
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0 if norm_a == norm_b else 1.0
+    cos = max(-1.0, min(1.0, dot / (norm_a * norm_b)))
+    return 1.0 - cos
+
+
+def region_embedding_distance(query_img: Matrix, query_window: int,
+                              reference_img: Matrix,
+                              reference_window: int,
+                              coeffs: int = 8) -> float:
+    """Cosine distance between the DCT embeddings of two windows."""
+    return embedding_distance(
+        region_embedding(query_img, query_window, coeffs),
+        region_embedding(reference_img, reference_window, coeffs))
+
+
+# ------------------------------------------------------------ bundle
+@dataclass(frozen=True)
+class VerificationFeatures:
+    """Every v0.10 verification signal for one candidate pair."""
+
+    segment_distance: int
+    support: WindowSupport
+    nmad8: float
+    nmad16: float
+    nmad32: float
+    gradient_mad: float
+    embedding_distance: float       # 8x8 DCT coeffs, DC dropped
+    embedding4_distance: float      # 4x4 DCT coeffs, DC dropped
+    color_nmad: float = float("nan")  # nan when colour not supplied
+
+
+def pair_features(query_img: Matrix, query_segments: Sequence[int],
+                  query_window: int,
+                  reference_img: Matrix,
+                  reference_segments: Sequence[int],
+                  reference_window: int,
+                  query_channels: Sequence[Matrix] = (),
+                  reference_channels: Sequence[Matrix] = (),
+                  support_threshold: int = 8) -> VerificationFeatures:
+    """Compute all verification features for one candidate pair.
+
+    ``query_window`` / ``reference_window`` are the winning window
+    pair from :func:`segment_match_search`. Colour channels are
+    optional; without them ``color_nmad`` is NaN rather than a
+    silently luma-only number.
+    """
+    support = window_support(query_segments, reference_segments,
+                             support_threshold)
+    color = float("nan")
+    if query_channels or reference_channels:
+        color = region_color_mad(query_channels, query_window,
+                                 reference_channels, reference_window)
+    return VerificationFeatures(
+        segment_distance=support.best,
+        support=support,
+        nmad8=region_mad(query_img, query_window, reference_img,
+                         reference_window, size=8, normalize=True),
+        nmad16=region_mad(query_img, query_window, reference_img,
+                          reference_window, size=16, normalize=True),
+        nmad32=region_mad(query_img, query_window, reference_img,
+                          reference_window, size=32, normalize=True),
+        gradient_mad=region_gradient_mad(
+            query_img, query_window, reference_img, reference_window),
+        embedding_distance=region_embedding_distance(
+            query_img, query_window, reference_img, reference_window,
+            coeffs=8),
+        embedding4_distance=region_embedding_distance(
+            query_img, query_window, reference_img, reference_window,
+            coeffs=4),
+        color_nmad=color,
+    )
