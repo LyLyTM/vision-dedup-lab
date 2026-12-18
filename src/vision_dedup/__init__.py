@@ -9,7 +9,8 @@ from .scan import ScanReport, scan
 from .review import build_review_queue, export_review_queue
 from .cleanup import (actions_by_split, build_cleanup_plan,
                     cleanup_to_markdown, export_cleanup_plan,
-                    sweep_cleanup_plans)
+                    percolation_cliff, sweep_cleanup_plans,
+                    sweep_cleanup_plans_by_threshold)
 from .verdicts import (calibrate_thresholds, calibration_to_markdown,
                        load_review_verdicts, normalize_decision)
 from .datasets import (CIFAR10_CLASSES, cifar10_class_counts,
@@ -27,14 +28,15 @@ from .verify import (VerificationFeatures, WindowSupport,
                      region_embedding, region_embedding_distance,
                      region_gradient_mad, window_support)
 
-__version__ = "0.18.0"
+__version__ = "0.19.0"
 __all__ = [
     "BKTree", "MultiIndex", "UnionFind", "HASHERS", "SEGMENT_WINDOWS",
     "Evidence", "WindowMatch", "explain_images", "explain_pair",
     "window_name",
     "ScanReport", "build_review_queue", "export_review_queue",
     "actions_by_split", "build_cleanup_plan", "cleanup_to_markdown",
-    "export_cleanup_plan", "sweep_cleanup_plans",
+    "export_cleanup_plan", "percolation_cliff", "sweep_cleanup_plans",
+    "sweep_cleanup_plans_by_threshold",
     "calibrate_thresholds", "calibration_to_markdown",
     "load_review_verdicts", "normalize_decision",
     "crop_fraction", "format_hash", "hamming", "hash_image",

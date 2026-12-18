@@ -284,16 +284,110 @@ def sweep_cleanup_plans(items: List[dict], radii,
     ``remove_by_split`` / ``review_by_split`` counts and
     ``pairs_used``.
     """
+    rows = sweep_cleanup_plans_by_threshold(
+        items, radii, score_key="distance", keep_split=keep_split,
+        include_kept=include_kept)
+    for row in rows:
+        row["radius"] = row.pop("threshold")
+    return rows
+
+
+def sweep_cleanup_plans_by_threshold(items: List[dict], thresholds,
+                                     score_key: str = "distance",
+                                     keep_split: str = "train",
+                                     include_kept: bool = False
+                                     ) -> List[dict]:
+    """Build one cleanup plan per score threshold (v0.19).
+
+    Generalises :func:`sweep_cleanup_plans` from an integer hash
+    radius to any numeric score carried on the items -- an
+    embedding distance (``opponent_embedding_distance``), an nMAD,
+    a calibrated probability.  At threshold ``t`` only items with
+    ``item[score_key] <= t`` take part; items without that score
+    (a human verdict with no number attached) take part at every
+    threshold, so a sweep over automatic scores never silently
+    drops a pair a person already judged.
+
+    The question this answers that a radius sweep cannot: a hash
+    radius is a coarse staircase (CIFAR-10 pHash distances are all
+    even, so the plan jumps from radius 8 to 10 with nothing in
+    between), while a continuous score can be swept finely enough
+    to see whether the percolation cliff is a property of the
+    dataset or an artefact of the staircase -- and whether a
+    better-ordered score (embedding distance orders pairs by
+    actual similarity, not by which side of a median each DCT
+    coefficient fell) pushes the cliff further out at the same
+    removal count.
+
+    Raises ``ValueError`` if a present score is not a real number
+    (a string score from a hand-edited CSV would otherwise compare
+    silently wrong in Python 2 style or crash mid-sweep).
+    Returns one row per threshold, same shape as the radius sweep
+    with ``threshold``/``score_key`` instead of ``radius``.
+    """
+    scored = []
+    for item in items:
+        value = item.get(score_key)
+        if value is not None and not isinstance(value, (int, float)):
+            raise ValueError(
+                f"score {score_key!r} must be numeric, got {value!r}")
+        scored.append((value, item))
     rows = []
-    for radius in radii:
-        selected = [item for item in items
-                    if item.get("distance") is None
-                    or item["distance"] <= radius]
+    for threshold in thresholds:
+        selected = [item for value, item in scored
+                    if value is None or value <= threshold]
         plan = build_cleanup_plan(selected, include_kept=include_kept,
                                   keep_split=keep_split)
-        row = {"radius": radius, "pairs_used": len(selected)}
+        row = {"threshold": threshold, "score_key": score_key,
+               "pairs_used": len(selected)}
         row.update(plan["summary"])
         row["remove_by_split"] = actions_by_split(plan, "remove")
         row["review_by_split"] = actions_by_split(plan, "review")
         rows.append(row)
     return rows
+
+
+def percolation_cliff(rows: List[dict],
+                      metric: str = "largest_component") -> Optional[dict]:
+    """Largest step-to-step jump of ``metric`` across a sweep (v0.19).
+
+    ``rows`` are sweep rows in threshold order (either sweep
+    flavour; the step label is read from ``threshold`` or
+    ``radius``).  The cliff is the consecutive pair with the
+    largest ratio ``after / before`` (ties broken by the larger
+    absolute jump; a step from 0 counts as ratio ``after``, so
+    0 -> 2 does not beat 74 -> 1,003), because percolation is
+    multiplicative: a largest component going 74 -> 1,003 (x13.5)
+    is the event, while the already-giant component growing
+    1,003 -> 10,946 has a far larger delta but is just more of
+    the same regime.  Sweep finely enough that no single step
+    spans the whole small-cluster regime, or the ratio will
+    (correctly, for that coarse sweep) crown that step instead.
+
+    Returns ``None`` for fewer than two rows, else a dict with
+    ``metric``, ``from_threshold``, ``to_threshold``, ``before``,
+    ``after``, ``delta`` and ``ratio``.  Read it as "the threshold
+    just before ``to_threshold`` is the last one whose plan still
+    looks like the small-cluster regime" -- not as a recommended
+    operating point, which also depends on precision at that
+    threshold.
+    """
+    if len(rows) < 2:
+        return None
+
+    def label(row):
+        return row.get("threshold", row.get("radius"))
+
+    best = None
+    for prev, cur in zip(rows, rows[1:]):
+        before, after = prev[metric], cur[metric]
+        ratio = after / before if before else float(after)
+        candidate = {"metric": metric,
+                     "from_threshold": label(prev),
+                     "to_threshold": label(cur),
+                     "before": before, "after": after,
+                     "delta": after - before, "ratio": ratio}
+        if best is None or (ratio, candidate["delta"]) > \
+                (best["ratio"], best["delta"]):
+            best = candidate
+    return best

@@ -26,7 +26,9 @@ from vision_dedup.review import (build_review_queue,         # noqa: E402
 from vision_dedup.cleanup import (actions_by_split,          # noqa: E402
                                    build_cleanup_plan,
                                    export_cleanup_plan,
-                                   sweep_cleanup_plans)
+                                   percolation_cliff,
+                                   sweep_cleanup_plans,
+                                   sweep_cleanup_plans_by_threshold)
 from vision_dedup.verdicts import (calibrate_thresholds,      # noqa: E402
                                    load_review_verdicts,
                                    normalize_decision)
@@ -1842,6 +1844,73 @@ class CleanupPlanTest(unittest.TestCase):
         self.assertEqual(rows[0]["components"], 5000)
         self.assertEqual(rows[0]["remove"], 5000)
         self.assertEqual(rows[0]["largest_component"], 2)
+
+    def test_sweep_by_embedding_threshold(self):
+        # Continuous score, finely swept: the weak bridge edge at
+        # 0.04 is what merges the two clusters, and a human verdict
+        # with no score rides along at every threshold.
+        items = [
+            dict(self._item("train/a.pgm", "test/a.pgm", "duplicate"),
+                 opponent_embedding_distance=0.01),
+            dict(self._item("train/b.pgm", "test/b.pgm", "duplicate"),
+                 opponent_embedding_distance=0.02),
+            dict(self._item("test/a.pgm", "train/b.pgm", "duplicate"),
+                 opponent_embedding_distance=0.04),
+            self._item("train/c.pgm", "test/c.pgm", "duplicate")]
+        rows = sweep_cleanup_plans_by_threshold(
+            items, [0.005, 0.02, 0.04],
+            score_key="opponent_embedding_distance")
+        self.assertEqual([r["pairs_used"] for r in rows], [1, 3, 4])
+        self.assertEqual([r["largest_component"] for r in rows],
+                         [2, 2, 4])
+        self.assertEqual(rows[1]["score_key"],
+                         "opponent_embedding_distance")
+        cliff = percolation_cliff(rows)
+        self.assertEqual(cliff["from_threshold"], 0.02)
+        self.assertEqual(cliff["to_threshold"], 0.04)
+        self.assertEqual((cliff["before"], cliff["after"]), (2, 4))
+        self.assertAlmostEqual(cliff["ratio"], 2.0)
+
+    def test_sweep_by_threshold_rejects_string_score(self):
+        items = [dict(self._item("train/a.pgm", "test/a.pgm",
+                                 "duplicate"), distance="8")]
+        with self.assertRaises(ValueError):
+            sweep_cleanup_plans_by_threshold(items, [8])
+
+    def test_percolation_cliff_ratio_not_delta(self):
+        # 0 -> 2 must not beat 74 -> 1003, and the late +1997 step
+        # of the already-giant component must not beat the x13.5
+        # percolation step: percolation is ratio, not delta.
+        rows = [{"radius": r, "largest_component": v}
+                for r, v in [(0, 0), (2, 2), (4, 5), (6, 12),
+                             (8, 74), (10, 1003), (12, 3000)]]
+        cliff = percolation_cliff(rows)
+        self.assertEqual((cliff["from_threshold"],
+                          cliff["to_threshold"]), (8, 10))
+        self.assertIsNone(percolation_cliff(rows[:1]))
+        self.assertIsNone(percolation_cliff([]))
+
+    def test_cli_cleanup_plan_sweep(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "review.csv")
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=[
+                    "status", "a", "split_a", "b", "split_b",
+                    "cross_split", "decision",
+                    "opponent_embedding_distance"])
+                writer.writeheader()
+                for a, b, score in [("train/a.pgm", "test/a.pgm", 0.01),
+                                    ("train/b.pgm", "test/b.pgm", 0.09)]:
+                    writer.writerow({
+                        "status": "kept", "a": a, "split_a": "train",
+                        "b": b, "split_b": "test", "cross_split": "True",
+                        "decision": "duplicate",
+                        "opponent_embedding_distance": score})
+            self.assertEqual(cli_main([
+                "cleanup-plan", path,
+                "--sweep-score", "opponent_embedding_distance",
+                "--sweep-thresholds", "0.02,0.1",
+                "--format", "json"]), 0)
 
 
 if __name__ == "__main__":

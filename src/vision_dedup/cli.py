@@ -9,7 +9,8 @@ from .evidence import explain_pair
 from .hashes import (format_hash, hamming, hash_image,
                      hash_image_segments, segment_distance)
 from .cleanup import (build_cleanup_plan, cleanup_to_markdown,
-                      export_cleanup_plan)
+                      export_cleanup_plan, percolation_cliff,
+                      sweep_cleanup_plans_by_threshold)
 from .review import export_review_queue
 from .verdicts import (calibrate_thresholds, calibration_to_markdown,
                        load_review_verdicts)
@@ -139,6 +140,16 @@ def main(argv: list[str] | None = None) -> int:
                          help="đưa cả đề xuất loại chưa duyệt tay vào remove.txt")
     p_clean.add_argument("--keep-split", default="train",
                          help="split ưu tiên giữ đại diện cụm (mặc định train)")
+    p_clean.add_argument("--sweep-thresholds", metavar="T1,T2,...",
+                         help="thay vì một kế hoạch, quét kế hoạch theo "
+                              "các ngưỡng điểm này (vd 0.01,0.02,0.05) "
+                              "để thấy vách percolation trước khi tin "
+                              "một ngưỡng duy nhất")
+    p_clean.add_argument("--sweep-score", default="distance",
+                         help="cột điểm để quét (mặc định distance; vd "
+                              "opponent_embedding_distance, nmad16). "
+                              "Cặp không có điểm này — verdict người "
+                              "duyệt — tham gia mọi ngưỡng")
     p_clean.add_argument("--format", choices=["md", "json"], default="md")
 
     args = parser.parse_args(argv)
@@ -148,6 +159,52 @@ def main(argv: list[str] | None = None) -> int:
             items = load_review_verdicts(args.review_file)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
+        if args.sweep_thresholds:
+            if args.out_dir:
+                parser.error("--sweep-thresholds không ghi --out-dir: "
+                             "quét để chọn ngưỡng trước, rồi chạy lại "
+                             "không quét để xuất kế hoạch")
+            try:
+                thresholds = [float(t) for t in
+                              args.sweep_thresholds.split(",") if t.strip()]
+            except ValueError:
+                parser.error("--sweep-thresholds phải là danh sách số "
+                             "cách nhau bằng dấu phẩy")
+            if not thresholds:
+                parser.error("--sweep-thresholds rỗng")
+            try:
+                rows = sweep_cleanup_plans_by_threshold(
+                    items, thresholds, score_key=args.sweep_score,
+                    keep_split=args.keep_split,
+                    include_kept=args.include_kept)
+            except ValueError as exc:
+                parser.error(str(exc))
+            cliff = percolation_cliff(rows)
+            if args.format == "json":
+                print(json.dumps({"score_key": args.sweep_score,
+                                  "rows": rows, "cliff": cliff},
+                                 ensure_ascii=False, indent=2))
+            else:
+                print(f"# Quét kế hoạch làm sạch theo "
+                      f"`{args.sweep_score}`\n")
+                print("| ngưỡng | cặp | cụm | cụm lớn nhất | loại | "
+                      "xem lại |")
+                print("|---:|---:|---:|---:|---:|---:|")
+                for row in rows:
+                    print(f"| {row['threshold']:g} | "
+                          f"{row['pairs_used']} | {row['components']} | "
+                          f"{row['largest_component']} | "
+                          f"{row['remove']} | {row['review_files']} |")
+                if cliff:
+                    print(f"\nVách percolation (cụm lớn nhất): "
+                          f"{cliff['before']} → {cliff['after']} "
+                          f"(×{cliff['ratio']:.2f}) khi ngưỡng qua "
+                          f"{cliff['from_threshold']:g} → "
+                          f"{cliff['to_threshold']:g}. Ngưỡng ngay "
+                          f"trước vách là ngưỡng cuối còn ở chế độ "
+                          f"cụm nhỏ — chưa chắc là ngưỡng nên dùng, "
+                          f"còn phụ thuộc độ chính xác tại đó.")
+            return 0
         plan = build_cleanup_plan(items, include_kept=args.include_kept,
                                   keep_split=args.keep_split)
         if args.out_dir:
