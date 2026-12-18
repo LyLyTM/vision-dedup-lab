@@ -1,4 +1,6 @@
+import csv
 import json
+import struct
 import os
 import random
 import sys
@@ -19,6 +21,8 @@ from vision_dedup.hashes import (HASHERS, SEGMENT_WINDOWS,  # noqa: E402
 from vision_dedup.evidence import (compose_rect, explain_images,  # noqa: E402
                                    explain_pair, window_name)
 from vision_dedup.scan import scan                           # noqa: E402
+from vision_dedup.review import (build_review_queue,         # noqa: E402
+                                 export_review_queue)
 from vision_dedup.datasets import (CIFAR10_CLASSES,          # noqa: E402
                                    cifar10_class_counts,
                                    cifar10_record_to_gray,
@@ -1426,6 +1430,123 @@ class TestEmbeddingResizeSize(unittest.TestCase):
                     a, 0, a, 0, coeffs=coeffs, size=size)
             with self.assertRaises(ValueError):
                 color_embedding(a, 0, coeffs=coeffs, size=size)
+
+
+class TestReviewQueue(unittest.TestCase):
+    """v0.15: manual-review queue export with winning-window crops."""
+
+    def _dataset(self, root):
+        os.makedirs(os.path.join(root, "train"))
+        os.makedirs(os.path.join(root, "test"))
+        img = make_image(71)
+        write_pgm(img, os.path.join(root, "train", "a.pgm"))
+        # Planted leakage: centre crop of the train image in test.
+        write_pgm(crop_frac(img, .11, .11, .89, .89),
+                  os.path.join(root, "test", "a_crop.pgm"))
+        # Same-split duplicate inside train.
+        other = make_image(72)
+        write_pgm(other, os.path.join(root, "train", "b.pgm"))
+        write_pgm(brightness(other, 15),
+                  os.path.join(root, "train", "b_bright.pgm"))
+        write_pgm(make_image(73), os.path.join(root, "test", "c.pgm"))
+        return scan(root, method="segment", threshold=8)
+
+    def test_risk_order_leakage_first_and_export_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            report = self._dataset(root)
+            queue = build_review_queue(report)
+            self.assertTrue(queue)
+            self.assertTrue(queue[0]["leakage"])
+            self.assertEqual(queue[0]["rank"], 1)
+            # Every kept pair appears exactly once.
+            self.assertEqual(len(queue), len(report.pairs))
+            out = os.path.join(root, "review")
+            items = export_review_queue(report, out)
+            for name in ("index.html", "review.csv", "review.json"):
+                self.assertTrue(os.path.exists(os.path.join(out, name)),
+                                name)
+            with open(os.path.join(out, "review.json"),
+                      encoding="utf-8") as fh:
+                data = json.load(fh)
+            self.assertEqual(len(data["items"]), len(items))
+            with open(os.path.join(out, "review.csv"),
+                      encoding="utf-8", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual(len(rows), len(items))
+            self.assertIn("decision", rows[0])
+            self.assertEqual(rows[0]["decision"], "")
+            # Crops are real BMPs no larger than the 192 box.
+            for item in items:
+                for side in ("a", "b"):
+                    path = os.path.join(out, item[f"crop_{side}"])
+                    with open(path, "rb") as fh:
+                        head = fh.read(26)
+                    self.assertEqual(head[:2], b"BM")
+                    w, h = struct.unpack("<ii", head[18:26])
+                    self.assertLessEqual(max(w, h), 192)
+                    self.assertGreater(min(w, h), 0)
+            with open(os.path.join(out, "index.html"),
+                      encoding="utf-8") as fh:
+                page = fh.read()
+            self.assertIn("LEAKAGE", page)
+            self.assertIn("crops/0001_a.bmp", page)
+
+    def test_uncertainty_order_and_rejected_opt_in(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            # A verification cut-off tight enough to reject candidates.
+            report = scan(root, method="segment", threshold=8,
+                          verify_embedding_max=0.0)
+            kept_only = build_review_queue(report)
+            self.assertTrue(all(i["status"] == "kept"
+                                for i in kept_only))
+            with_rejected = build_review_queue(
+                report, include_rejected=True, order="uncertainty")
+            self.assertEqual(len(with_rejected),
+                             len(report.pairs)
+                             + len(report.rejected_pairs))
+            uncertainties = [i["uncertainty"] for i in with_rejected]
+            self.assertEqual(uncertainties,
+                             sorted(uncertainties, reverse=True))
+            limited = build_review_queue(report, include_rejected=True,
+                                         limit=1)
+            self.assertEqual(len(limited), 1)
+            for bad in ({"order": "random"}, {"limit": 0},
+                        {"limit": True}):
+                with self.assertRaises(ValueError):
+                    build_review_queue(report, **bad)
+            with self.assertRaises(ValueError):
+                export_review_queue(report, os.path.join(root, "x"),
+                                    crop_box=4)
+
+    def test_missing_crop_keeps_pair_and_cli(self):
+        with tempfile.TemporaryDirectory() as root:
+            report = self._dataset(root)
+            # Delete a paired image after scanning: export must keep
+            # the pair and record crop_error instead of hiding it.
+            victim = report.pairs[0][0]
+            os.remove(os.path.join(root, victim))
+            out = os.path.join(root, "review")
+            items = export_review_queue(report, out)
+            self.assertEqual(len(items), len(report.pairs))
+            self.assertTrue(any("crop_error" in i for i in items))
+            with open(os.path.join(out, "index.html"),
+                      encoding="utf-8") as fh:
+                self.assertIn("unavailable", fh.read())
+        with tempfile.TemporaryDirectory() as root:
+            self._dataset(root)
+            out = os.path.join(root, "review")
+            code = cli_main(["scan", root, "--method", "segment",
+                             "--review-dir", out,
+                             "--review-order", "uncertainty",
+                             "--review-limit", "2",
+                             "--output", os.path.join(root, "r.md")])
+            self.assertEqual(code, 0)
+            with open(os.path.join(out, "review.json"),
+                      encoding="utf-8") as fh:
+                self.assertLessEqual(len(json.load(fh)["items"]), 2)
+            with self.assertRaises(SystemExit):
+                cli_main(["scan", root, "--review-limit", "0"])
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import sys
 from .evidence import explain_pair
 from .hashes import (format_hash, hamming, hash_image,
                      hash_image_segments, segment_distance)
+from .review import export_review_queue
 from .scan import scan
 
 
@@ -68,6 +69,21 @@ def main(argv: list[str] | None = None) -> int:
                              "32; v0.14 CIFAR-10: coeffs 4 + size 16 "
                              "ngang coeffs 8 + size 32 mà rẻ ~3 lần, "
                              "ngưỡng riêng)")
+    p_scan.add_argument("--review-dir", metavar="DIR",
+                        help="xuất hàng đợi duyệt tay vào DIR: "
+                             "index.html (crop cửa sổ thắng cạnh nhau) "
+                             "+ review.csv (cột decision/notes) + "
+                             "review.json + crops/*.bmp")
+    p_scan.add_argument("--review-order", choices=["risk", "uncertainty"],
+                        default="risk",
+                        help="risk = rò rỉ chắc chắn trước; "
+                             "uncertainty = cặp sát ngưỡng (khó quyết "
+                             "nhất) trước")
+    p_scan.add_argument("--review-include-rejected", action="store_true",
+                        help="đưa cả cặp bị kiểm chứng loại vào hàng "
+                             "đợi (kiểm toán âm tính giả của bộ lọc)")
+    p_scan.add_argument("--review-limit", type=int, default=None,
+                        metavar="N", help="chỉ xuất N cặp đầu hàng đợi")
     p_scan.add_argument("--fail-on-leakage", action="store_true",
                         help="thoát mã 2 nếu phát hiện rò rỉ (dùng cho CI)")
 
@@ -154,6 +170,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--verify-coeffs phải nằm trong 2..32")
     if not args.verify_coeffs <= args.verify_size <= 64:
         parser.error("--verify-size phải nằm trong coeffs..64")
+    if args.review_limit is not None and args.review_limit < 1:
+        parser.error("--review-limit phải >= 1")
     report = scan(args.root, method=args.method, threshold=threshold,
                   cache_path=args.cache,
                   verify_embedding_max=args.verify_embedding,
@@ -163,6 +181,14 @@ def main(argv: list[str] | None = None) -> int:
                   args.verify_opponent_embedding,
                   verify_coeffs=args.verify_coeffs,
                   verify_size=args.verify_size)
+    if args.review_dir:
+        items = export_review_queue(
+            report, args.review_dir,
+            include_rejected=args.review_include_rejected,
+            order=args.review_order, limit=args.review_limit)
+        print(f"Đã xuất hàng đợi duyệt tay: {args.review_dir} "
+              f"({len(items)} cặp, thứ tự {args.review_order})",
+              file=sys.stderr)
     text = (json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
             if args.format == "json" else report.to_markdown())
     if args.output:

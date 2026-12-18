@@ -387,3 +387,22 @@ Nhận xét: ba embedding trả lời ba câu hỏi khác nhau. Luma mù màu ho
 - **Resize 16×16 là thắng lợi chi phí sạch**: coeffs 4/size 16 trùng coeffs 4/size 32 ở AUC (0,999/0,999), cặp giữ (22/10 so 22/11), AND (18/11 cả hai) và ngưỡng gần như không đổi (RGB 0,024/0,024, opponent 0,026/0,027), nhưng embedding rẻ 2,8–2,9× (RGB 1,33→0,48 ms, opponent 1,62→0,55, luma 0,45→0,16). Coeffs 8/size 16 cũng ngang coeffs 8/size 32 rẻ 2,7×. Lý do ngưỡng không đổi: khối coeffs của DCT 16 chạm tần số tương đối gấp đôi, nhưng resize song tuyến xuống 16 đã lọc thông thấp tương đương — hai hiệu ứng bù nhau ở thang này. So mặc định cũ coeffs 8/size 32, cấu hình coeffs 4/size 16 rẻ ~4,4× mỗi embedding opponent (2,40→0,55 ms) cùng chất lượng vận hành.
 - **Đánh đổi duy nhất**: opponent coeffs nhỏ phạt sửa màu nặng hơn (cân bằng trắng recall 0,143–0,153 ở coeffs 3–4 so 0,263 ở coeffs 8; crop+cân bằng trắng 0,047–0,080 so 0,083) và crop+sáng+nhiễu nhỉnh hơn một chút (0,493–0,527 so 0,480). RGB giữ cân bằng trắng 0,993 mọi coeffs ≥3. Định nghĩa "trùng" vẫn quyết định tín hiệu như v0.12.
 - Khuyến nghị: giữ mặc định coeffs 8/size 32 (ngưỡng cũ không đổi nghĩa), quét lớn dùng `--verify-coeffs 4 --verify-size 16` với ngưỡng CIFAR-10 ở trên; dataset khác chạy lại benchmark này. Giới hạn: một dataset 32×32, cùng nhãn là proxy độ chính xác, ảnh lớn hơn (resize từ 96×96+ xuống 16 mất chi tiết hơn) chưa đo — coeffs/size tối ưu có thể dịch theo độ phân giải gốc.
+
+## 14. Hàng đợi duyệt tay: thứ tự risk vs uncertainty (v0.15)
+
+`benchmarks/bench_review_queue.py` (~11 giây): ground truth tổng hợp v0.11 (40 train + 40 trồng test + 40 không liên quan), quét segment ≤8 + embedding ≤0,072 — 89 ứng viên → 39 cặp giữ (39 rò rỉ, 0 dương tính giả), 50 bị loại (1 cặp trồng bị loại oan). Hàng đợi chấm bằng vị trí của cặp trồng: recall trồng trong 10/20/40 hạng đầu và hạng của dương tính giả đầu tiên, hai thứ tự × kèm/không kèm cặp bị loại:
+
+| Thứ tự | Kèm cặp bị loại | Hàng đợi | Recall trồng @10 | @20 | @40 | FP đầu tiên |
+|---|---|---|---|---|---|---|
+| risk | không | 39 | 0,250 | 0,500 | 0,975 | — |
+| risk | có | 89 | 0,250 | 0,500 | 1,000 | 41 |
+| uncertainty | không | 39 | 0,250 | 0,500 | 0,975 | — |
+| uncertainty | có | 89 | 0,025 | 0,025 | 0,025 | 1 |
+
+Đọc kết quả:
+
+- **Risk xếp đúng việc của nó**: nhóm giữ-cross-split trước, khoảng cách tăng dần trong nhóm — 40 hạng đầu chứa toàn bộ 40 cặp trồng kể cả cặp bị bộ lọc loại oan (hạng 40), dương tính giả đầu tiên hạng 41. Người duyệt ngân sách 40 cặp xác nhận được 100% rò rỉ trồng thay vì 39/89 cặp ngẫu nhiên.
+- **Uncertainty đo độ sát ngưỡng, và cặp bị loại sát ngưỡng phần lớn là dương tính giả**: kèm cặp bị loại, 39/40 hạng đầu là cặp không trồng — recall@40 sụp 1,000 → 0,025. Đây không phải lỗi thứ tự mà là định nghĩa: uncertainty trả lời "verdict tự động nào dễ sai nhất" (kiểm toán/hiệu chuẩn cut-off), risk trả lời "rò rỉ nào chắc nhất" (xác nhận/xử lý). Dùng nhầm thứ tự tốn đúng ngân sách duyệt tay.
+- Chỉ cặp đã giữ, hai thứ tự trùng recall vì bộ lọc đã loại hết dương tính giả trên tập này — khác biệt thứ tự chỉ lộ khi hàng đợi còn cặp biên.
+- Chi phí xuất toàn bộ (89 cặp kèm bị loại): 178 crop BMP + HTML/CSV/JSON = 3.094 KiB, 2,08 giây (23 ms/cặp, gồm đọc lại pixel + crop + resize + ghi BMP). BMP không nén chiếm gần hết dung lượng (~17 KiB/crop 96×96); hộp crop mặc định 192 không phóng to ảnh nhỏ hơn.
+- Giới hạn: một tập tổng hợp, cặp giữ không còn FP nên chưa đo được thứ tự trong vùng giữ-có-FP (CIFAR-10 segment ≤8 + embedding giữ 19 cặp cùng nhãn 1,000 ở v0.10 — cũng sạch; vùng bẩn thật là segment ≤8 chưa kiểm chứng, 701 cặp cùng nhãn 0,455, chưa xuất hàng đợi đo recall@k theo nhãn).
