@@ -2,7 +2,7 @@
 
 from .index import BKTree, MultiIndex, UnionFind
 from .hashes import (HASHERS, SEGMENT_WINDOWS, crop_fraction, format_hash,
-                     hamming, hash_image, hash_image_segments,
+                     hamming, hash_image, hash_image_segments, load_rgb,
                      segment_distance, segment_hashes)
 from .evidence import Evidence, WindowMatch, explain_images, explain_pair, window_name
 from .scan import ScanReport, scan
@@ -14,25 +14,28 @@ from .twostage import (PairMatch, SegmentMatch, SegmentSearchResult,
                        segment_index_search, segment_match_search,
                        two_stage_search, verify_segment_matches)
 from .verify import (VerificationFeatures, WindowSupport,
-                     embedding_distance, pair_features,
-                     region_color_mad, region_embedding,
-                     region_embedding_distance, region_gradient_mad,
-                     window_support)
+                     color_embedding, embedding_distance,
+                     opponent_channels, pair_features,
+                     region_color_embedding_distance, region_color_mad,
+                     region_embedding, region_embedding_distance,
+                     region_gradient_mad, window_support)
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 __all__ = [
     "BKTree", "MultiIndex", "UnionFind", "HASHERS", "SEGMENT_WINDOWS",
     "Evidence", "WindowMatch", "explain_images", "explain_pair",
     "window_name",
     "ScanReport", "crop_fraction", "format_hash", "hamming", "hash_image",
-    "hash_image_segments", "scan", "segment_distance", "segment_hashes",
+    "hash_image_segments", "load_rgb", "scan", "segment_distance",
+    "segment_hashes",
     "CIFAR10_CLASSES", "cifar10_class_counts", "cifar10_record_to_gray", "cifar10_record_to_rgb",
     "iter_cifar10_binary", "PairMatch", "TwoStageResult",
     "segment_index_search", "two_stage_search", "SegmentMatch",
     "SegmentSearchResult", "VerifiedMatch", "region_mad",
     "segment_match_search", "verify_segment_matches",
-    "VerificationFeatures", "WindowSupport", "embedding_distance",
-    "pair_features", "region_color_mad", "region_embedding",
-    "region_embedding_distance", "region_gradient_mad",
-    "window_support", "__version__",
+    "VerificationFeatures", "WindowSupport", "color_embedding",
+    "embedding_distance", "opponent_channels", "pair_features",
+    "region_color_embedding_distance", "region_color_mad",
+    "region_embedding", "region_embedding_distance",
+    "region_gradient_mad", "window_support", "__version__",
 ]

@@ -286,3 +286,49 @@ Sinh bởi `benchmarks/bench_scan_verify.py` (dataset tổng hợp có ground tr
 | + cả hai | 89 | 38 | 51 | 0,950 | 0 | 38 | 1,22 s |
 
 Nhận xét: segment ≤8 một mình báo 89 cặp trong đó 49 là va chạm cửa sổ giữa ảnh không liên quan — đúng lũ dương tính giả v0.8/v0.9 đo trên CIFAR-10, nay thấy ở quy mô dataset nhỏ. Một bộ lọc duy nhất (nMAD16 hoặc embedding) xóa sạch FP với giá 1/40 bản trồng và ~0,3 s cho 89 ứng viên (~3,4 ms/cặp gồm đọc lại pixel lười). Phân tách số đo: embedding cặp trồng tối đa 0,0955 (kế tiếp 0,0583) so FP tối thiểu 0,0903, chồng lấn đúng một cặp; nMAD16 trồng tối đa 17,4 so FP tối thiểu 21,1, không chồng lấn — ở 96×96 tổng hợp nMAD16 tách sạch hơn embedding, ngược thứ hạng CIFAR-10 32×32, nhắc rằng ngưỡng và cả lựa chọn tín hiệu phải hiệu chuẩn theo dataset. AND cả hai ngưỡng CIFAR-10 cho recall 0,950, chặt hơn cần thiết ở đây. Cặp bị loại vẫn ở trong báo cáo kèm embedding/nMAD của chúng để kiểm toán.
+
+## 11. Embedding DCT màu từng kênh (v0.12)
+
+Sinh bởi `benchmarks/bench_color_embedding_cifar10.py` (cùng tập con chính xác 1.000 test × 10.000 train, cùng biến đổi crop trồng như v0.9/v0.10, cộng biến đổi màu trồng trên 300 ảnh test thật: cân bằng trắng gain (1,25; 1,0; 0,75), bão hoà ×0,5/×1,5 quanh luma, bản sao mất màu, hoán kênh R/B, crop tâm 75% + cân bằng trắng; tổng ~609 giây, trong đó segment-hash 11.000 ảnh 264 giây, tìm kiếm segment-first 146 giây, đặc trưng 701 cặp ứng viên 19,4 ms/cặp). Embedding màu: DCT tần số thấp 8×8 từng mặt phẳng, bỏ DC, mỗi mặt phẳng chuẩn hoá L2 riêng rồi nối (189 chiều); opponent dùng mặt phẳng Y / R−G / B−(R+G)/2 thay RGB.
+
+Phân tách tín hiệu (cùng nhãn 319 cặp so khác nhãn 382 trong tập con; crop trồng gộp 1.063 cặp qua segment ≤8 so khác nhãn):
+
+| Tín hiệu | AUC trồng thật | AUC cùng nhãn | Trung vị trồng / khác nhãn |
+|---|---|---|---|
+| **Opponent Y/R−G/B−Y** | **1,000** | 0,634 | 0,033 / 0,762 |
+| RGB từng kênh (đều) | 0,999 | 0,694 | 0,028 / 0,412 |
+| RGB trọng số luma | 0,998 | 0,693 | 0,028 / 0,390 |
+| Embedding luma 8×8 (v0.10) | 0,997 | 0,695 | 0,028 / 0,362 |
+| nMAD màu theo kênh | 0,982 | 0,634 | 10,4 / 35,3 |
+| nMAD16 (v0.9) | 0,973 | 0,635 | 10,1 / 33,5 |
+
+Điểm vận hành ở recall crop trồng gộp ~0,75 (ngưỡng từ phân vị cặp trồng, tiền điều kiện segment ≤8):
+
+| Kiểm chứng | Ngưỡng | Cặp còn lại | Ảnh test chạm | Cùng nhãn |
+|---|---|---|---|---|
+| **Opponent** | ≤0,052 | **10** | 10 (1,00%) | **1,000** |
+| RGB từng kênh | ≤0,045 | 20 | 15 (1,50%) | 1,000 |
+| RGB trọng số luma | ≤0,045 | 20 | 15 (1,50%) | 1,000 |
+| Luma 8×8 | ≤0,045 | 21 | 16 (1,60%) | 1,000 |
+| nMAD màu | ≤13,19 | 42 | 18 (1,80%) | 0,810 |
+| nMAD16 | ≤12,81 | 55 | 23 (2,30%) | 0,745 |
+
+AND với luật v0.9 (segment ≤8 + nMAD16 ≤15: 79 cặp, cùng nhãn 0,696, recall trồng gộp 0,876): thêm opponent ≤0,095 giữ 95% cặp trồng của luật gốc cắt còn **12 cặp, cùng nhãn 1,000** (giữ 90%: opponent ≤0,069 còn 9 cặp); thêm RGB/luma ≤0,070 giữ 95% còn 19 cặp — opponent gần như chia đôi hàng đợi duyệt tay so với embedding luma ở cùng recall.
+
+Recall từng biến đổi trồng ở ngưỡng điểm vận hành trên (đã gồm tiền điều kiện segment ≤8; cột segment là trần của mọi kiểm chứng):
+
+| Biến đổi | Segment ≤8 | Luma | RGB | RGB trọng số luma | Opponent | nMAD16 |
+|---|---|---|---|---|---|---|
+| Crop tâm 75% | 0,933 | 0,690 | 0,690 | 0,697 | **0,767** | 0,650 |
+| Crop góc 66% | 0,783 | 0,630 | 0,633 | 0,640 | **0,713** | 0,660 |
+| Dải ngang 70% | 0,890 | 0,670 | 0,677 | 0,670 | 0,697 | **0,737** |
+| Crop+sáng+nhiễu | 0,937 | **0,667** | 0,657 | 0,650 | 0,480 | 0,610 |
+| Sáng+nhiễu | 1,000 | 1,000 | 1,000 | 1,000 | 0,940 | 1,000 |
+| Cân bằng trắng | 1,000 | 1,000 | 0,997 | 0,997 | 0,263 | 1,000 |
+| Bão hoà ×0,5 | 1,000 | 1,000 | 0,940 | 0,987 | 1,000 | 1,000 |
+| Bão hoà ×1,5 | 1,000 | 1,000 | 0,973 | 0,993 | 1,000 | 1,000 |
+| Mất màu | 1,000 | 1,000 | 0,673 | 0,783 | 0,007 | 1,000 |
+| Hoán kênh R/B | 1,000 | 0,953 | 0,467 | 0,567 | 0,007 | 0,980 |
+| Crop+cân bằng trắng | 0,937 | **0,663** | 0,660 | 0,663 | 0,083 | 0,623 |
+
+Nhận xét: ba embedding trả lời ba câu hỏi khác nhau. Luma mù màu hoàn toàn (hoán kênh vẫn recall 0,953, mất màu 1,000) — đúng nếu bản sửa màu vẫn tính là trùng/rò rỉ. RGB từng kênh giữ bất biến gain từng kênh đúng như thiết kế (cân bằng trắng 0,997, trung vị khoảng cách 0,001) đồng thời thấy sửa màu thật (mất màu 0,673, hoán kênh 0,467), AUC trồng 0,999 nhỉnh hơn luma. Opponent tách crop nguyên màu khỏi va chạm gần như hoàn hảo (AUC 1,000, 10 cặp cùng nhãn 1,000) vì mặt phẳng chroma chuẩn hoá riêng không bị cấu trúc chung pha loãng — nhưng chính chuẩn hoá riêng đó khuếch đại sửa màu và nhiễu: cân bằng trắng đổi mẫu R−G (không chỉ thang đo) nên recall sụp 0,263, mất màu/hoán kênh gần như bị loại hết (0,007), nhiễu hai kênh cộng dồn trong hiệu chroma kéo crop+sáng+nhiễu xuống 0,480; ngược lại bão hoà là thang đo thuần trên chroma nên opponent bất biến đúng (1,000). AUC cùng nhãn của opponent chỉ 0,634 (ngang nMAD) dù AUC trồng 1,000: cặp cùng nhãn không phải bản sao thì màu khác nhau thật, opponent phạt đúng điều đó — nhắc lại cùng nhãn là proxy, không phải ground truth. Khuyến nghị vận hành: mặc định RGB (`--verify-color-embedding`) khi sửa màu vẫn là trùng; opponent (`--verify-opponent-embedding`) khi cần hàng đợi duyệt tay ngắn nhất cho bản sao nguyên màu. Ngưỡng hiệu chuẩn CIFAR-10 32×32, dataset khác chạy lại benchmark này.

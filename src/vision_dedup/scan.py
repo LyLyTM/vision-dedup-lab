@@ -15,9 +15,11 @@ from typing import Dict, List, Optional, Tuple
 from .evidence import explain_pair, window_name
 from .index import MultiIndex, UnionFind
 from .hashes import (SEGMENT_WINDOWS, format_hash, hamming, hash_image,
-                     hash_image_segments, load_grayscale)
+                     hash_image_segments, load_grayscale, load_rgb)
 from .twostage import region_mad
-from .verify import region_embedding_distance
+from .verify import (opponent_channels,
+                     region_color_embedding_distance,
+                     region_embedding_distance)
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp",
               ".pgm", ".ppm", ".tif", ".tiff"}
@@ -52,6 +54,8 @@ class ScanReport:
     # in the report for audit instead of silently disappearing.
     verify_embedding_max: Optional[float] = None
     verify_nmad_max: Optional[float] = None
+    verify_color_embedding_max: Optional[float] = None  # v0.12
+    verify_opponent_embedding_max: Optional[float] = None  # v0.12
     candidates_before_verify: int = 0
     rejected_pairs: List[Tuple[str, str, int]] = field(default_factory=list)
     verification: Dict[Tuple[str, str], dict] = field(default_factory=dict)
@@ -59,7 +63,9 @@ class ScanReport:
     @property
     def verification_enabled(self) -> bool:
         return (self.verify_embedding_max is not None
-                or self.verify_nmad_max is not None)
+                or self.verify_nmad_max is not None
+                or self.verify_color_embedding_max is not None
+                or self.verify_opponent_embedding_max is not None)
 
     def _evidence_of(self, a: str, b: str) -> Optional[dict]:
         """Evidence trail for a pair (segment mode only, else None)."""
@@ -104,6 +110,9 @@ class ScanReport:
             "verification_filter": ({
                 "embedding_max": self.verify_embedding_max,
                 "nmad16_max": self.verify_nmad_max,
+                "color_embedding_max": self.verify_color_embedding_max,
+                "opponent_embedding_max":
+                    self.verify_opponent_embedding_max,
                 "candidates_before_verify": self.candidates_before_verify,
                 "kept_pairs": len(self.pairs),
                 "rejected_pairs": [
@@ -140,7 +149,10 @@ class ScanReport:
             lines.append(
                 f"- Kiểm chứng ứng viên / verification filter: "
                 f"embedding ≤ {self.verify_embedding_max}, "
-                f"nMAD16 ≤ {self.verify_nmad_max} — "
+                f"nMAD16 ≤ {self.verify_nmad_max}, "
+                f"embedding màu ≤ {self.verify_color_embedding_max}, "
+                f"embedding opponent ≤ "
+                f"{self.verify_opponent_embedding_max} — "
                 f"{self.candidates_before_verify} ứng viên → "
                 f"{len(self.pairs)} cặp giữ lại, "
                 f"{len(self.rejected_pairs)} cặp bị loại")
@@ -172,14 +184,16 @@ class ScanReport:
         if self.rejected_pairs:
             lines += ["## Cặp ứng viên bị loại bởi kiểm chứng "
                       "(rejected by verification)", "",
-                      "| Ảnh A | Ảnh B | Segment | Embedding | nMAD16 |",
-                      "|---|---|---|---|---|"]
+                      "| Ảnh A | Ảnh B | Segment | Embedding | nMAD16 | "
+                      "Embedding màu |",
+                      "|---|---|---|---|---|---|"]
             for a, b, dist in self.rejected_pairs:
                 v = self.verification.get((a, b)) or {}
                 lines.append(
                     f"| `{a}` | `{b}` | {dist} | "
                     f"{v.get('embedding_distance')} | "
-                    f"{v.get('nmad16')} |")
+                    f"{v.get('nmad16')} | "
+                    f"{v.get('color_embedding_distance')} |")
             lines.append("")
         if self.errors:
             lines += ["## File không đọc được", ""]
@@ -252,6 +266,7 @@ def _verify_candidates(report: ScanReport,
     recorded in its verification entry.
     """
     pixels: Dict[str, object] = {}
+    rgb_pixels: Dict[str, object] = {}
 
     def load(rel: str):
         if rel not in pixels:
@@ -260,6 +275,14 @@ def _verify_candidates(report: ScanReport,
             except Exception as exc:  # kept pair, recorded below
                 pixels[rel] = exc
         return pixels[rel]
+
+    def load_colour(rel: str):
+        if rel not in rgb_pixels:
+            try:
+                rgb_pixels[rel] = load_rgb(os.path.join(report.root, rel))
+            except Exception as exc:
+                rgb_pixels[rel] = exc
+        return rgb_pixels[rel]
 
     kept: List[Tuple[str, str, int]] = []
     for a, b, dist in candidates:
@@ -274,6 +297,8 @@ def _verify_candidates(report: ScanReport,
         entry = {"window_a": window_name(win_a),
                  "window_b": window_name(win_b),
                  "embedding_distance": None, "nmad16": None,
+                 "color_embedding_distance": None,
+                 "opponent_embedding_distance": None,
                  "kept": True}
         img_a, img_b = load(a), load(b)
         if isinstance(img_a, Exception) or isinstance(img_b, Exception):
@@ -294,6 +319,28 @@ def _verify_candidates(report: ScanReport,
         if (report.verify_nmad_max is not None
                 and nmad > report.verify_nmad_max):
             ok = False
+        if (report.verify_color_embedding_max is not None
+                or report.verify_opponent_embedding_max is not None):
+            rgb_a, rgb_b = load_colour(a), load_colour(b)
+            if isinstance(rgb_a, Exception) \
+                    or isinstance(rgb_b, Exception):
+                bad = rgb_a if isinstance(rgb_a, Exception) else rgb_b
+                entry["error"] = f"không đọc lại được pixel màu: {bad}"
+            else:
+                if report.verify_color_embedding_max is not None:
+                    colour = region_color_embedding_distance(
+                        rgb_a, win_a, rgb_b, win_b)
+                    entry["color_embedding_distance"] = round(colour, 6)
+                    if colour > report.verify_color_embedding_max:
+                        ok = False
+                if report.verify_opponent_embedding_max is not None:
+                    opponent = region_color_embedding_distance(
+                        opponent_channels(rgb_a), win_a,
+                        opponent_channels(rgb_b), win_b)
+                    entry["opponent_embedding_distance"] = \
+                        round(opponent, 6)
+                    if opponent > report.verify_opponent_embedding_max:
+                        ok = False
         entry["kept"] = ok
         report.verification[(a, b)] = entry
         if ok:
@@ -306,7 +353,10 @@ def _verify_candidates(report: ScanReport,
 def scan(root: str, method: str = "phash", threshold: int = 10,
          cache_path: Optional[str] = None,
          verify_embedding_max: Optional[float] = None,
-         verify_nmad_max: Optional[float] = None) -> ScanReport:
+         verify_nmad_max: Optional[float] = None,
+         verify_color_embedding_max: Optional[float] = None,
+         verify_opponent_embedding_max: Optional[float] = None,
+         ) -> ScanReport:
     """Scan `root` for near-duplicates.
 
     method: "ahash" | "dhash" | "phash" for a single global hash, or
@@ -335,10 +385,19 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
     cut 79 pairs to 19, all same-label -- but those thresholds are
     calibrated on 32x32 photos; recalibrate per dataset. Rejected
     candidates remain in the report (``rejected_pairs``) for audit.
+    v0.12 adds ``verify_color_embedding_max`` (per-channel RGB DCT
+    embedding; white-balance invariant) and
+    ``verify_opponent_embedding_max`` (Y/R-G/B-Y planes; the strictest
+    verifier on CIFAR-10 but rejects colour-edited duplicates --
+    see benchmarks/bench_color_embedding_cifar10.py). RGB planes are
+    loaded lazily, only for candidate images; grayscale sources
+    degrade to luma planes.
     """
     if method not in ("ahash", "dhash", "phash", "segment"):
         raise ValueError(f"unknown method {method!r}")
-    if verify_embedding_max is not None or verify_nmad_max is not None:
+    if (verify_embedding_max is not None or verify_nmad_max is not None
+            or verify_color_embedding_max is not None
+            or verify_opponent_embedding_max is not None):
         if method != "segment":
             raise ValueError(
                 "verification filter needs method='segment' "
@@ -348,10 +407,22 @@ def scan(root: str, method: str = "phash", threshold: int = 10,
             raise ValueError("verify_embedding_max must be in [0, 2]")
         if verify_nmad_max is not None and verify_nmad_max < 0.0:
             raise ValueError("verify_nmad_max must be >= 0")
+        if (verify_color_embedding_max is not None
+                and not 0.0 <= verify_color_embedding_max <= 2.0):
+            raise ValueError(
+                "verify_color_embedding_max must be in [0, 2]")
+        if (verify_opponent_embedding_max is not None
+                and not 0.0 <= verify_opponent_embedding_max <= 2.0):
+            raise ValueError(
+                "verify_opponent_embedding_max must be in [0, 2]")
     report = ScanReport(root=root, method=method, threshold=threshold,
                         cache_path=cache_path,
                         verify_embedding_max=verify_embedding_max,
-                        verify_nmad_max=verify_nmad_max)
+                        verify_nmad_max=verify_nmad_max,
+                        verify_color_embedding_max=
+                        verify_color_embedding_max,
+                        verify_opponent_embedding_max=
+                        verify_opponent_embedding_max)
     old_entries = _load_cache(cache_path, method)
     new_entries: dict = {}
     tree = MultiIndex()

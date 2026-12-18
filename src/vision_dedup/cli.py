@@ -43,6 +43,18 @@ def main(argv: list[str] | None = None) -> int:
                         metavar="MAX",
                         help="chỉ segment: loại cặp ứng viên có nMAD16 "
                              "cửa sổ thắng > MAX (v0.9 CIFAR-10: 15)")
+    p_scan.add_argument("--verify-color-embedding", type=float,
+                        default=None, metavar="MAX",
+                        help="chỉ segment: loại cặp ứng viên có khoảng "
+                             "cách embedding DCT màu từng kênh > MAX "
+                             "(hiệu chuẩn theo dataset)")
+    p_scan.add_argument("--verify-opponent-embedding", type=float,
+                        default=None, metavar="MAX",
+                        help="chỉ segment: loại cặp ứng viên có khoảng "
+                             "cách embedding DCT opponent Y/R-G/B-Y "
+                             "> MAX (chặt nhất nhưng loại cả bản "
+                             "trùng đã sửa màu; hiệu chuẩn theo "
+                             "dataset)")
     p_scan.add_argument("--fail-on-leakage", action="store_true",
                         help="thoát mã 2 nếu phát hiện rò rỉ (dùng cho CI)")
 
@@ -106,19 +118,32 @@ def main(argv: list[str] | None = None) -> int:
         threshold = 8 if args.method == "segment" else 10
     if not 0 <= threshold <= 64:
         parser.error("--threshold phải nằm trong 0..64")
-    if (args.verify_embedding is not None or args.verify_nmad is not None) \
+    if (args.verify_embedding is not None or args.verify_nmad is not None
+            or args.verify_color_embedding is not None
+            or args.verify_opponent_embedding is not None) \
             and args.method != "segment":
-        parser.error("--verify-embedding/--verify-nmad chỉ dùng với "
+        parser.error("--verify-embedding/--verify-nmad/"
+                     "--verify-color-embedding/"
+                     "--verify-opponent-embedding chỉ dùng với "
                      "--method segment")
     if args.verify_embedding is not None \
             and not 0.0 <= args.verify_embedding <= 2.0:
         parser.error("--verify-embedding phải nằm trong 0..2")
     if args.verify_nmad is not None and args.verify_nmad < 0:
         parser.error("--verify-nmad phải >= 0")
+    if args.verify_color_embedding is not None \
+            and not 0.0 <= args.verify_color_embedding <= 2.0:
+        parser.error("--verify-color-embedding phải nằm trong 0..2")
+    if args.verify_opponent_embedding is not None \
+            and not 0.0 <= args.verify_opponent_embedding <= 2.0:
+        parser.error("--verify-opponent-embedding phải nằm trong 0..2")
     report = scan(args.root, method=args.method, threshold=threshold,
                   cache_path=args.cache,
                   verify_embedding_max=args.verify_embedding,
-                  verify_nmad_max=args.verify_nmad)
+                  verify_nmad_max=args.verify_nmad,
+                  verify_color_embedding_max=args.verify_color_embedding,
+                  verify_opponent_embedding_max=
+                  args.verify_opponent_embedding)
     text = (json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
             if args.format == "json" else report.to_markdown())
     if args.output:

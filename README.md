@@ -248,6 +248,29 @@ vision-dedup scan ./dataset --method segment \
 ```
 
 
+## v0.12 — Embedding DCT màu từng kênh: opponent chặt nhất, RGB bền sửa màu
+
+v0.10 thắng bằng embedding DCT trên luma — nhưng luma là phép chiếu vứt màu đi trước khi kiểm chứng kịp thấy, và tín hiệu đứng thứ hai hôm đó là nMAD màu. v0.12 embed chính các kênh màu: `color_embedding` áp embedding DCT nhẹ của v0.10 cho từng mặt phẳng rồi nối lại (mỗi kênh chuẩn hoá L2 riêng, bỏ DC — nên **gain từng kênh/cân bằng trắng triệt tiêu đúng tuyệt đối**), và `opponent_channels` đổi RGB sang cơ sở opponent Y / R−G / B−(R+G)/2 để ngân sách hệ số chi một lần cho cấu trúc, một lần cho màu thay vì ba lần cho ba kênh tương quan. `pair_features` trả thêm `color_embedding_distance` + `opponent_embedding_distance`; `scan`/CLI thêm `--verify-color-embedding` và `--verify-opponent-embedding` (pixel màu đọc lười chỉ cho ảnh ứng viên, ảnh xám tự suy biến về mặt phẳng luma).
+
+Đo trên cùng tập con chính xác 1.000×10.000 + biến đổi trồng v0.10, cộng biến đổi màu trồng mới (cân bằng trắng, bão hoà ×0,5/×1,5, bản sao mất màu, hoán kênh R/B, crop+cân bằng trắng) — `benchmarks/bench_color_embedding_cifar10.py`, ~10 phút, chi tiết ở [`docs/benchmark-results.md`](docs/benchmark-results.md) mục 11. Điểm vận hành ở recall crop trồng gộp ~0,75:
+
+| Kiểm chứng | Ngưỡng | Cặp còn lại | Cùng nhãn | AUC trồng thật |
+|---|---|---|---|---|
+| **Opponent Y/R−G/B−Y** | ≤0,052 | **10** | **1,000** | **1,000** |
+| RGB từng kênh | ≤0,045 | 20 | 1,000 | 0,999 |
+| Luma (v0.10) | ≤0,045 | 21 | 1,000 | 0,997 |
+| nMAD màu | ≤13,19 | 42 | 0,810 | 0,982 |
+
+- **Opponent là bộ kiểm chứng chặt nhất từng đo**: AND với luật v0.9 (segment ≤8 + nMAD16 ≤15) giữ 95% crop trồng của luật gốc mà cắt 79 → **12 cặp cùng nhãn 1,000** (embedding luma: 19 cặp). Nhưng mặt phẳng chroma chuẩn hoá riêng cũng khuếch đại mọi sửa màu: recall bản trồng cân bằng trắng chỉ **0,263**, mất màu/hoán kênh **0,007**, crop+cân bằng trắng 0,083, crop+sáng+nhiễu 0,480 (nhiễu cộng dồn trong hiệu hai kênh). Opponent trả lời câu hỏi "có phải *đúng bản màu này* không", không phải "có phải cùng ảnh không".
+- **RGB từng kênh là bản cân bằng**: AUC 0,999, cân bằng trắng recall 0,997 (bất biến gain đúng như thiết kế), bão hoà 0,94–0,97; vẫn thấy sửa màu mà luma mù (mất màu 0,673, hoán kênh 0,467 — so luma 1,000/0,953). Trọng số luma (0,299/0,587/0,114) mềm hơn một chút ở mọi sửa màu, AUC 0,998.
+- Chọn theo định nghĩa "trùng" của dataset: rò rỉ train/test coi bản sửa màu vẫn là rò rỉ thì dùng embedding luma/RGB; kiểm chứng bản sao nguyên màu (hàng đợi duyệt tay ngắn nhất) thì opponent. Ngưỡng vẫn là của CIFAR-10 32×32, hiệu chuẩn lại theo dataset.
+
+```bash
+vision-dedup scan ./dataset --method segment --verify-color-embedding 0.045
+vision-dedup scan ./dataset --method segment --verify-nmad 15 --verify-opponent-embedding 0.095
+```
+
+
 ## Cài đặt & dùng
 
 Không phụ thuộc thư viện ngoài cho PGM/PPM; cài thêm Pillow để đọc JPEG/PNG/…:
@@ -262,6 +285,7 @@ Quét một dataset (thư mục con `train/`, `val/`, `test/` được nhận di
 vision-dedup scan ./dataset --method phash --threshold 10
 vision-dedup scan ./dataset --method segment --cache .dedup-cache.json  # quét tăng dần
 vision-dedup scan ./dataset --method segment --verify-embedding 0.072 --verify-nmad 15  # v0.11 lọc ứng viên
+vision-dedup scan ./dataset --method segment --verify-color-embedding 0.045  # v0.12 embedding màu RGB
 vision-dedup scan ./dataset --format json --output report.json --fail-on-leakage
 ```
 
@@ -296,7 +320,7 @@ PYTHONPATH=src python3 examples_demo.py
 ## Kiểm chứng
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests   # 68 test
+PYTHONPATH=src python3 -m unittest discover -s tests   # 76 test
 PYTHONPATH=src python3 benchmarks/bench.py             # sinh lại docs/benchmark-results.md
 python3 benchmarks/bench_hash_speed.py                 # v0.6 vs trước-v0.6, tự assert hash giống hệt
 python3 benchmarks/bench_cifar10.py <cifar-10-batches-bin>  # v0.7 quét rò rỉ CIFAR-10 thật (~4 phút)
@@ -304,9 +328,10 @@ python3 benchmarks/bench_twostage_cifar10.py <cifar-10-batches-bin>  # v0.8 hai 
 python3 benchmarks/bench_segment_first_cifar10.py <cifar-10-batches-bin>  # v0.9 segment-first + kiểm chứng vùng (~9 phút)
 python3 benchmarks/bench_verify_cifar10.py <cifar-10-batches-bin>  # v0.10 tầng kiểm chứng mạnh hơn (~8,5 phút)
 python3 benchmarks/bench_scan_verify.py                # v0.11 bộ lọc kiểm chứng trong scan, ground truth tổng hợp
+python3 benchmarks/bench_color_embedding_cifar10.py <cifar-10-batches-bin>  # v0.12 embedding màu RGB/opponent (~10 phút)
 ```
 
-Test bao gồm: bộ lọc kiểm chứng v0.11 trong scan/CLI (giữ bản sao đúng, loại crop ở ngưỡng chặt, rò rỉ/cụm chỉ tính cặp đã giữ, báo cáo MD/JSON kèm cặp bị loại, từ chối method không phải segment), tầng kiểm chứng v0.10 (hỗ trợ cửa sổ khớp brute force, gradient bất biến độ sáng, nMAD màu thấy điều luma bỏ sót, embedding DCT dấu hệ số khớp bit pHash + cửa sổ phẳng, bundle pair_features, reader RGB), segment-first kèm cửa sổ thắng (khớp brute force kể cả tie-breaking, region MAD/nMAD bất biến độ sáng, kiểm chứng giữ crop loại va chạm, provider lười), tìm kiếm hai giai đoạn (provider lười chỉ gọi cho ảnh trong cặp ứng viên, cặp biên toàn cục 9–12 chỉ giữ khi có cửa sổ khớp, crop cứng bị giai đoạn 1 bỏ lỡ nhưng segment-index bắt được, segment-index khớp brute force), reader CIFAR-10 binary (trọng số luma từng kênh, split/index/nhãn/raw bytes, file cắt cụt/thiếu bị từ chối, histogram nhãn), tối ưu tốc độ v0.6 không đổi hash (DCT khối thấp vs DCT đầy đủ, segment tại chỗ vs crop-rồi-hash, Hamming/`segment_distance` vs reference, ảnh rỗng bị từ chối), evidence trail khớp biến đổi thật (cùng khung/crop tâm/crop wide/cả hai reframe/không liên quan, khung crop trong một thang, CLI `explain`, evidence trong báo cáo scan), tính đúng của cả ba hash, segment hash bắt được crop tâm/góc/wide/tall/sát cạnh mà pHash toàn cục bỏ sót (kể cả quét rò rỉ ảnh bị crop lọt split), multi-index và BK-tree khớp brute force ở nhiều bán kính (kể cả bán kính lớn rơi về quét tuyến tính), phát hiện rò rỉ + file hỏng khi quét, cache tăng dần (dùng lại toàn bộ, file đổi/xóa, cache hỏng/khác method/thang cửa sổ cũ), và mã thoát CI.
+Test bao gồm: embedding màu v0.12 (bất biến gain từng kênh đúng tuyệt đối, hoán kênh xa, thấy màu mà luma bỏ sót kể cả khi luma giống hệt, ảnh xám suy biến về khoảng cách luma, trọng số kênh, reader RGB PNM, bộ lọc màu/opponent trong scan/CLI giữ bản cân bằng trắng loại bản hoán kênh), bộ lọc kiểm chứng v0.11 trong scan/CLI (giữ bản sao đúng, loại crop ở ngưỡng chặt, rò rỉ/cụm chỉ tính cặp đã giữ, báo cáo MD/JSON kèm cặp bị loại, từ chối method không phải segment), tầng kiểm chứng v0.10 (hỗ trợ cửa sổ khớp brute force, gradient bất biến độ sáng, nMAD màu thấy điều luma bỏ sót, embedding DCT dấu hệ số khớp bit pHash + cửa sổ phẳng, bundle pair_features, reader RGB), segment-first kèm cửa sổ thắng (khớp brute force kể cả tie-breaking, region MAD/nMAD bất biến độ sáng, kiểm chứng giữ crop loại va chạm, provider lười), tìm kiếm hai giai đoạn (provider lười chỉ gọi cho ảnh trong cặp ứng viên, cặp biên toàn cục 9–12 chỉ giữ khi có cửa sổ khớp, crop cứng bị giai đoạn 1 bỏ lỡ nhưng segment-index bắt được, segment-index khớp brute force), reader CIFAR-10 binary (trọng số luma từng kênh, split/index/nhãn/raw bytes, file cắt cụt/thiếu bị từ chối, histogram nhãn), tối ưu tốc độ v0.6 không đổi hash (DCT khối thấp vs DCT đầy đủ, segment tại chỗ vs crop-rồi-hash, Hamming/`segment_distance` vs reference, ảnh rỗng bị từ chối), evidence trail khớp biến đổi thật (cùng khung/crop tâm/crop wide/cả hai reframe/không liên quan, khung crop trong một thang, CLI `explain`, evidence trong báo cáo scan), tính đúng của cả ba hash, segment hash bắt được crop tâm/góc/wide/tall/sát cạnh mà pHash toàn cục bỏ sót (kể cả quét rò rỉ ảnh bị crop lọt split), multi-index và BK-tree khớp brute force ở nhiều bán kính (kể cả bán kính lớn rơi về quét tuyến tính), phát hiện rò rỉ + file hỏng khi quét, cache tăng dần (dùng lại toàn bộ, file đổi/xóa, cache hỏng/khác method/thang cửa sổ cũ), và mã thoát CI.
 
 ## Cấu trúc
 
@@ -318,7 +343,7 @@ src/vision_dedup/
   scan.py     quét dataset, gom cụm trùng, phát hiện rò rỉ split, báo cáo MD/JSON
   datasets.py reader CIFAR-10 binary (stream record, luma ITU-R 601-2)
   twostage.py tìm kiếm hai giai đoạn, segment-first kèm cửa sổ thắng và kiểm chứng MAD/nMAD theo vùng
-  verify.py   tầng kiểm chứng mạnh: hỗ trợ cửa sổ, nMAD đa thang/màu, gradient, embedding DCT nhẹ
+  verify.py   tầng kiểm chứng mạnh: hỗ trợ cửa sổ, nMAD đa thang/màu, gradient, embedding DCT nhẹ luma + màu RGB/opponent
   cli.py      giao diện dòng lệnh
 benchmarks/   ảnh tổng hợp xác định theo seed + benchmark độ bền/tốc độ
 tests/        unit test
@@ -338,6 +363,7 @@ docs/         kết quả benchmark sinh tự động
 - [x] Segment-first cho rò rỉ do crop với ngưỡng chặt hơn 8 + kiểm chứng cửa sổ bằng MAD/nMAD theo vùng — xong ở v0.9
 - [x] Tầng kiểm chứng mạnh hơn cho ứng viên crop của segment-first — xong ở v0.10 (embedding DCT nhẹ AUC trồng thật 0,997; 21 cặp cùng nhãn 1,000 ở recall crop 0,75)
 - [x] Tích hợp kiểm chứng embedding/nMAD vào `scan`/CLI — xong ở v0.11 (FP 49→0 ở recall trồng 0,975 trên ground truth tổng hợp)
+- [x] Embedding DCT màu từng kênh + opponent — xong ở v0.12 (opponent AUC trồng 1,000, 10 cặp cùng nhãn 1,000 ở recall crop 0,75 nhưng loại bản sửa màu; RGB AUC 0,999 bất biến cân bằng trắng)
 
 ## Giấy phép
 

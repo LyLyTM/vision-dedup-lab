@@ -222,6 +222,78 @@ def region_embedding_distance(query_img: Matrix, query_window: int,
         region_embedding(reference_img, reference_window, coeffs))
 
 
+# ------------------------------------------------- colour embedding
+def color_embedding(channels: Sequence[Matrix], window: int,
+                    coeffs: int = 8,
+                    weights: Sequence[float] | None = None,
+                    ) -> Tuple[float, ...]:
+    """Per-channel DCT embedding of one ladder window (v0.12).
+
+    Each channel is embedded exactly like :func:`region_embedding`
+    (low-frequency DCT block, DC dropped, L2-normalised on its own),
+    scaled by ``sqrt(weight)`` and concatenated. Normalising per
+    channel makes the embedding invariant to a per-channel gain --
+    a white-balance shift cancels exactly -- while the colour layout
+    the luma projection discards stays visible: two windows with the
+    same luma pattern but different colours embed far apart.
+
+    ``weights`` defaults to equal weight per channel; pass luma
+    weights (0.299, 0.587, 0.114) to down-weight chroma instead.
+    A channel with no AC energy contributes zeros, so a grayscale
+    copy (all planes equal) still embeds sensibly.
+    """
+    if not channels:
+        raise ValueError("channels must be non-empty")
+    if weights is None:
+        weights = [1.0] * len(channels)
+    if len(weights) != len(channels) or any(w < 0 for w in weights) \
+            or not any(weights):
+        raise ValueError("weights must match channels, be >= 0, "
+                         "and not all zero")
+    out: list[float] = []
+    for chan, weight in zip(channels, weights):
+        scale = math.sqrt(weight)
+        out.extend(scale * v
+                   for v in region_embedding(chan, window, coeffs))
+    return tuple(out)
+
+
+def region_color_embedding_distance(
+        query_channels: Sequence[Matrix], query_window: int,
+        reference_channels: Sequence[Matrix], reference_window: int,
+        coeffs: int = 8,
+        weights: Sequence[float] | None = None) -> float:
+    """Cosine distance between per-channel DCT embeddings."""
+    if len(query_channels) != len(reference_channels):
+        raise ValueError("channel sequences must have equal length")
+    return embedding_distance(
+        color_embedding(query_channels, query_window, coeffs, weights),
+        color_embedding(reference_channels, reference_window, coeffs,
+                        weights))
+
+
+def opponent_channels(
+        rgb: Sequence[Matrix]) -> Tuple[Matrix, Matrix, Matrix]:
+    """RGB planes -> opponent planes (Y, R-G, B-(R+G)/2).
+
+    The opponent basis decorrelates what RGB repeats: Y carries the
+    luma structure, the two chroma planes carry colour layout with
+    zero mean on gray. Embedding opponent planes (instead of RGB)
+    spends the coefficient budget once on structure and once on
+    colour, rather than three times on correlated channels.
+    """
+    if len(rgb) != 3:
+        raise ValueError("opponent_channels needs exactly 3 planes")
+    r, g, b = rgb
+    h, w = len(r), len(r[0])
+    y_plane = [[0.299 * r[j][i] + 0.587 * g[j][i] + 0.114 * b[j][i]
+                for i in range(w)] for j in range(h)]
+    rg_plane = [[r[j][i] - g[j][i] for i in range(w)] for j in range(h)]
+    by_plane = [[b[j][i] - 0.5 * (r[j][i] + g[j][i])
+                 for i in range(w)] for j in range(h)]
+    return y_plane, rg_plane, by_plane
+
+
 # ------------------------------------------------------------ bundle
 @dataclass(frozen=True)
 class VerificationFeatures:
@@ -236,6 +308,9 @@ class VerificationFeatures:
     embedding_distance: float       # 8x8 DCT coeffs, DC dropped
     embedding4_distance: float      # 4x4 DCT coeffs, DC dropped
     color_nmad: float = float("nan")  # nan when colour not supplied
+    # v0.12 colour embeddings, nan when colour not supplied
+    color_embedding_distance: float = float("nan")     # RGB planes
+    opponent_embedding_distance: float = float("nan")  # Y/R-G/B-Y
 
 
 def pair_features(query_img: Matrix, query_segments: Sequence[int],
@@ -256,9 +331,18 @@ def pair_features(query_img: Matrix, query_segments: Sequence[int],
     support = window_support(query_segments, reference_segments,
                              support_threshold)
     color = float("nan")
+    color_emb = float("nan")
+    opponent_emb = float("nan")
     if query_channels or reference_channels:
         color = region_color_mad(query_channels, query_window,
                                  reference_channels, reference_window)
+        color_emb = region_color_embedding_distance(
+            query_channels, query_window,
+            reference_channels, reference_window)
+        if len(query_channels) == 3 and len(reference_channels) == 3:
+            opponent_emb = region_color_embedding_distance(
+                opponent_channels(query_channels), query_window,
+                opponent_channels(reference_channels), reference_window)
     return VerificationFeatures(
         segment_distance=support.best,
         support=support,
@@ -277,4 +361,6 @@ def pair_features(query_img: Matrix, query_segments: Sequence[int],
             query_img, query_window, reference_img, reference_window,
             coeffs=4),
         color_nmad=color,
+        color_embedding_distance=color_emb,
+        opponent_embedding_distance=opponent_emb,
     )

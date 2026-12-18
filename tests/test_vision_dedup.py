@@ -13,7 +13,8 @@ from synth import (CROP_TRANSFORMS, TRANSFORMS, brightness,  # noqa: E402
 from vision_dedup.index import BKTree, MultiIndex, UnionFind            # noqa: E402
 from vision_dedup.cli import main as cli_main                # noqa: E402
 from vision_dedup.hashes import (HASHERS, SEGMENT_WINDOWS,  # noqa: E402
-                                 crop_fraction, hamming, hash_image, phash,
+                                 crop_fraction, hamming, hash_image,
+                                 load_grayscale, load_rgb, phash,
                                  segment_distance, segment_hashes)
 from vision_dedup.evidence import (compose_rect, explain_images,  # noqa: E402
                                    explain_pair, window_name)
@@ -23,7 +24,9 @@ from vision_dedup.datasets import (CIFAR10_CLASSES,          # noqa: E402
                                    cifar10_record_to_gray,
                                    cifar10_record_to_rgb,
                                    iter_cifar10_binary)
-from vision_dedup.verify import (embedding_distance, pair_features,  # noqa: E402
+from vision_dedup.verify import (color_embedding, embedding_distance,  # noqa: E402
+                                 opponent_channels, pair_features,
+                                 region_color_embedding_distance,
                                  region_color_mad, region_embedding,
                                  region_embedding_distance,
                                  region_gradient_mad, window_support)
@@ -946,6 +949,128 @@ class TestVerify(unittest.TestCase):
             cifar10_record_to_rgb(b"short")
 
 
+class TestColorEmbedding(unittest.TestCase):
+    """v0.12: per-channel DCT colour embedding + opponent planes."""
+
+    def _channels(self, seed=5):
+        # three independent patterns, mid-range so gains do not clip
+        planes = []
+        for k in range(3):
+            img = make_image(seed + k)
+            planes.append([[40.0 + 0.7 * v for v in row] for row in img])
+        return tuple(planes)
+
+    def test_identical_and_gain_invariant(self):
+        chans = self._channels()
+        self.assertAlmostEqual(
+            region_color_embedding_distance(chans, 0, chans, 0), 0.0,
+            places=9)
+        # per-channel gain (white balance) cancels exactly: each
+        # channel embedding is normalised on its own, DC dropped
+        gained = tuple([[v * gain for v in row] for row in chan]
+                       for chan, gain in zip(chans, (1.4, 0.8, 1.1)))
+        self.assertAlmostEqual(
+            region_color_embedding_distance(chans, 0, gained, 0), 0.0,
+            places=9)
+
+    def test_channel_swap_is_far(self):
+        chans = self._channels()
+        swapped = (chans[2], chans[1], chans[0])
+        self.assertGreater(
+            region_color_embedding_distance(chans, 0, swapped, 0), 0.4)
+
+    def test_sees_colour_luma_misses(self):
+        # coloured copy with exactly the same luma plane
+        base = make_image(9)
+        # low-frequency half-plane: survives the 8x8 DCT block
+        pattern = [[1 if x < 48 else -1 for x in range(96)]
+                   for _ in range(96)]
+        gray = (base, base, base)
+        coloured = (
+            [[base[y][x] + 100 * pattern[y][x] for x in range(96)]
+             for y in range(96)],
+            [[base[y][x] - 100 * 0.299 / 0.587 * pattern[y][x]
+              for x in range(96)] for y in range(96)],
+            base)
+        self.assertAlmostEqual(
+            region_embedding_distance(base, 0, base, 0), 0.0, places=9)
+        self.assertGreater(
+            region_color_embedding_distance(gray, 0, coloured, 0), 0.2)
+        # opponent chroma planes are normalised on their own, so
+        # the colour signal is not diluted by the shared structure
+        self.assertGreater(
+            region_color_embedding_distance(
+                opponent_channels(gray), 0,
+                opponent_channels(coloured), 0), 0.4)
+
+    def test_grayscale_degrades_to_luma(self):
+        a, b = make_image(3), make_image(4)
+        self.assertAlmostEqual(
+            region_color_embedding_distance((a, a, a), 0, (b, b, b), 0),
+            region_embedding_distance(a, 0, b, 0), places=9)
+        # opponent of a gray image: chroma planes are flat, so the
+        # distance is the luma distance again
+        self.assertAlmostEqual(
+            region_color_embedding_distance(
+                opponent_channels((a, a, a)), 0,
+                opponent_channels((b, b, b)), 0),
+            region_embedding_distance(a, 0, b, 0), places=9)
+
+    def test_weights_and_validation(self):
+        chans = self._channels()
+        emb = color_embedding(chans, 0)
+        self.assertEqual(len(emb), 3 * 63)
+        # zero-weighting two channels leaves the third one's geometry
+        only_r = region_color_embedding_distance(
+            chans, 0, self._channels(20), 0, weights=(1.0, 0.0, 0.0))
+        self.assertAlmostEqual(
+            only_r,
+            region_embedding_distance(chans[0], 0,
+                                      self._channels(20)[0], 0),
+            places=9)
+        with self.assertRaises(ValueError):
+            color_embedding((), 0)
+        with self.assertRaises(ValueError):
+            color_embedding(chans, 0, weights=(1.0, 1.0))
+        with self.assertRaises(ValueError):
+            color_embedding(chans, 0, weights=(0.0, 0.0, 0.0))
+        with self.assertRaises(ValueError):
+            region_color_embedding_distance(chans, 0, chans[:2], 0)
+        with self.assertRaises(ValueError):
+            opponent_channels(chans[:2])
+
+    def test_load_rgb_pnm(self):
+        with tempfile.TemporaryDirectory() as root:
+            ppm = os.path.join(root, "c.ppm")
+            with open(ppm, "wb") as fh:
+                fh.write(b"P6\n2 1\n255\n")
+                fh.write(bytes([255, 0, 0, 0, 0, 255]))
+            r, g, b = load_rgb(ppm)
+            self.assertEqual((r[0], g[0], b[0]),
+                             ([255.0, 0.0], [0.0, 0.0], [0.0, 255.0]))
+            pgm = os.path.join(root, "g.pgm")
+            write_pgm([[10.0, 200.0]], pgm)
+            r, g, b = load_rgb(pgm)
+            self.assertEqual(r, g)
+            self.assertEqual(g, b)
+            self.assertEqual(load_grayscale(pgm), r)
+
+    def test_pair_features_colour_fields(self):
+        chans = self._channels()
+        gray = chans[1]
+        segs = segment_hashes(gray)
+        feats = pair_features(gray, segs, 0, gray, segs, 0)
+        self.assertNotEqual(feats.color_embedding_distance,
+                            feats.color_embedding_distance)  # nan
+        feats = pair_features(gray, segs, 0, gray, segs, 0,
+                              query_channels=chans,
+                              reference_channels=chans)
+        self.assertAlmostEqual(feats.color_embedding_distance, 0.0,
+                               places=9)
+        self.assertAlmostEqual(feats.opponent_embedding_distance, 0.0,
+                               places=9)
+
+
 class TestScanVerification(unittest.TestCase):
     """v0.11: embedding/nMAD verification filter inside scan + CLI."""
 
@@ -1048,6 +1173,84 @@ class TestScanVerification(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 cli_main(["scan", root, "--method", "phash",
                           "--verify-embedding", "0.1"])
+
+    def _write_ppm(self, channels, path):
+        h, w = len(channels[0]), len(channels[0][0])
+        with open(path, "wb") as fh:
+            fh.write(f"P6\n{w} {h}\n255\n".encode("ascii"))
+            fh.write(bytes(
+                int(round(min(255.0, max(0.0, channels[c][y][x]))))
+                for y in range(h) for x in range(w) for c in range(3)))
+
+    def test_colour_embedding_filter(self):
+        # G carries the structure (luma-dominant); R/B are quiet
+        # patterns, so an R/B swap stays a segment candidate while
+        # the colour embedding sees it clearly. A white-balance copy
+        # (per-channel gain) must pass a strict colour threshold.
+        green = make_image(81)
+        quiet_r = [[128.0 + 0.25 * (v - 128.0) for v in row]
+                   for row in make_image(82)]
+        quiet_b = [[128.0 + 0.25 * (v - 128.0) for v in row]
+                   for row in make_image(83)]
+        base = (quiet_r, green, quiet_b)
+        with tempfile.TemporaryDirectory() as root:
+            for split in ("train", "test"):
+                os.makedirs(os.path.join(root, split))
+            self._write_ppm(base, os.path.join(root, "train", "c.ppm"))
+            gained = tuple([[v * gain for v in row] for row in chan]
+                           for chan, gain in zip(base, (0.85, 1.0, 1.15)))
+            self._write_ppm(gained,
+                            os.path.join(root, "test", "c_wb.ppm"))
+            self._write_ppm((quiet_b, green, quiet_r),
+                            os.path.join(root, "test", "c_swap.ppm"))
+            report = scan(root, method="segment", threshold=8,
+                          verify_color_embedding_max=0.05)
+            kept = {frozenset((a, b)) for a, b, _ in report.pairs}
+            rejected = {frozenset((a, b))
+                        for a, b, _ in report.rejected_pairs}
+            self.assertIn(frozenset(("train/c.ppm", "test/c_wb.ppm")),
+                          kept)
+            self.assertIn(frozenset(("train/c.ppm", "test/c_swap.ppm")),
+                          rejected)
+            d = report.to_dict()
+            self.assertEqual(
+                d["verification_filter"]["color_embedding_max"], 0.05)
+            swap = [v for (a, b), v in report.verification.items()
+                    if "c_swap" in a + b and "train/c" in a + b][0]
+            self.assertGreater(swap["color_embedding_distance"], 0.05)
+            self.assertIn("Embedding màu", report.to_markdown())
+            with self.assertRaises(ValueError):
+                scan(root, method="phash",
+                     verify_color_embedding_max=0.1)
+            with self.assertRaises(ValueError):
+                scan(root, method="segment",
+                     verify_color_embedding_max=3.0)
+            out = os.path.join(root, "report.json")
+            code = cli_main(["scan", root, "--method", "segment",
+                             "--verify-color-embedding", "0.05",
+                             "--format", "json", "--output", out])
+            self.assertEqual(code, 0)
+            # opponent embedding: same verdicts on this dataset, and
+            # its distance is reported per pair
+            report = scan(root, method="segment", threshold=8,
+                          verify_opponent_embedding_max=0.05)
+            kept = {frozenset((a, b)) for a, b, _ in report.pairs}
+            rejected = {frozenset((a, b))
+                        for a, b, _ in report.rejected_pairs}
+            self.assertIn(frozenset(("train/c.ppm", "test/c_wb.ppm")),
+                          kept)
+            self.assertIn(frozenset(("train/c.ppm", "test/c_swap.ppm")),
+                          rejected)
+            swap = [v for (a, b), v in report.verification.items()
+                    if "c_swap" in a + b and "train/c" in a + b][0]
+            self.assertGreater(swap["opponent_embedding_distance"],
+                               0.05)
+            self.assertEqual(
+                report.to_dict()["verification_filter"]
+                ["opponent_embedding_max"], 0.05)
+            with self.assertRaises(ValueError):
+                scan(root, method="segment",
+                     verify_opponent_embedding_max=-0.1)
 
 
 if __name__ == "__main__":

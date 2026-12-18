@@ -29,8 +29,39 @@ def load_grayscale(path: str) -> Matrix:
         return _load_pnm(path)
 
 
+def load_rgb(path: str) -> Tuple[Matrix, Matrix, Matrix]:
+    """Load an image as (R, G, B) matrices of floats in 0..255.
+
+    Grayscale sources (PGM, or a Pillow image without colour) return
+    the same plane three times, so colour verification degrades to
+    luma instead of failing. PNM fallback covers P2/P3/P5/P6.
+    """
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(path) as im:
+            rgb = im.convert("RGB")
+            w, h = rgb.size
+            px = list(rgb.getdata())
+        return tuple(  # type: ignore[return-value]
+            [[float(px[y * w + x][c]) for x in range(w)]
+             for y in range(h)]
+            for c in range(3))
+    except ImportError:
+        return _load_pnm_rgb(path)
+
+
 def _load_pnm(path: str) -> Matrix:
     """Pure-Python reader for PGM/PPM (P2/P3/P5/P6), no dependencies."""
+    r, g, b = _load_pnm_rgb(path)
+    if r is g:  # grayscale source: planes are the same object
+        return r
+    return [[0.299 * r[y][x] + 0.587 * g[y][x] + 0.114 * b[y][x]
+             for x in range(len(r[0]))] for y in range(len(r))]
+
+
+def _load_pnm_rgb(path: str) -> Tuple[Matrix, Matrix, Matrix]:
+    """PNM reader returning (R, G, B) planes; PGM replicates its plane."""
     with open(path, "rb") as fh:
         data = fh.read()
     tokens: list[bytes] = []
@@ -67,18 +98,13 @@ def _load_pnm(path: str) -> Matrix:
         if len(values) < count:
             raise ValueError(f"truncated file: {path}")
     scale = 255.0 / maxval
-    rows: Matrix = []
-    for y in range(h):
-        row = []
-        for x in range(w):
-            base = (y * w + x) * channels
-            if channels == 3:
-                r, g, b = (values[base + k] * scale for k in range(3))
-                row.append(0.299 * r + 0.587 * g + 0.114 * b)
-            else:
-                row.append(values[base] * scale)
-        rows.append(row)
-    return rows
+    planes: List[Matrix] = []
+    for c in range(channels):
+        planes.append([[values[(y * w + x) * channels + c] * scale
+                        for x in range(w)] for y in range(h)])
+    if channels == 1:
+        return planes[0], planes[0], planes[0]
+    return planes[0], planes[1], planes[2]
 
 
 # ---------------------------------------------------------------- resizing
